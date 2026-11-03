@@ -320,36 +320,29 @@ async def start(body: Start, uid=Depends(user)):
 
 
 async def start_release(body, metadata_only=False):
-    release = app.state.catalog.release(body.release) if metadata_only else None
+    release = app.state.catalog.release(body.release)
     # An existing torrent/link is sufficient for a file list; fetching the full
     # description first used to serialize indexing behind unrelated HTML requests.
     if metadata_only and release and release.get('torrent_id') in app.state.torrents.handles:
         return {'id': release['torrent_id']}
-    if not release or not (release.get('download') or release.get('magnet')):
+    if not release:
         release = await app.state.catalog.detail(body.release)
     if not release:
         raise HTTPException(404, 'Release not found')
     try:
-        if app.state.catalog.jackett and not release.get('download') and not release.get('magnet'):
-            from .catalog import title_key
-            await app.state.catalog.provider_search(release['provider'], title_key(release['title']))
-            release = app.state.catalog.release(body.release)
-        if not release.get('download') and not release.get('magnet') and app.state.catalog.metadata:
-            fresh = await app.state.catalog.metadata.detail(release['provider'], release['source_id'])
-            release['magnet'] = fresh.get('magnet', '')
-            app.state.catalog.put(release)
-        source = release.get('magnet', '')
-        if app.state.catalog.jackett and release.get('download'):
-            source = await app.state.catalog.jackett.download(release['download'])
+        from .sources import resolve
+        source = await resolve(app.state.catalog, release)
         if not source:
             raise HTTPException(409, detail={'code': 'source_missing', 'message': 'Источник не предоставил torrent или magnet. Выберите другую раздачу.'})
-        key = await app.state.torrents.add(source, metadata_only=metadata_only)
-        release['torrent_id'] = key
-        app.state.catalog.put(release)
-    except httpx.HTTPError:
+    except (httpx.HTTPError, ValueError, RuntimeError) as error:
         raise HTTPException(502, detail={'code':'tracker_unavailable', 'message':'Трекер временно не отдаёт раздачу. Повторите позже или выберите другую.'})
+    try:
+        key = await app.state.torrents.add(source, metadata_only=metadata_only)
     except (ValueError, RuntimeError) as error:
         raise HTTPException(409, detail={'code':'torrent_invalid', 'message':'Не удалось прочитать данные торрента. Выберите другую раздачу.'}) from error
+    release = app.state.catalog.release(body.release) or release
+    release['torrent_id'] = key
+    app.state.catalog.put(release)
     return {'id': key}
 
 

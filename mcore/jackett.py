@@ -1,6 +1,8 @@
 """Server-only Jackett adapter. API keys and download links never reach MApp."""
 from pathlib import Path
+import asyncio
 import re
+import time
 import httpx
 
 
@@ -10,8 +12,26 @@ class Jackett:
         self.key = Path(config['api_key_file']).read_text().strip()
         self.indexers = config.get('indexers', {'rutracker': 'rutracker', 'kinozal': 'kinozal-magnet'})
         self.client = httpx.AsyncClient(timeout=150, trust_env=False)
+        self.search_locks = {}
+        self.retry_at = {}
+        self.failures = {}
 
     async def search(self, provider, query):
+        lock = self.search_locks.setdefault(provider, asyncio.Lock())
+        if lock.locked() or time.monotonic() < self.retry_at.get(provider, 0):
+            raise ValueError('Tracker search busy or cooling down')
+        async with lock:
+            try:
+                result = await self._search(provider, query)
+            except (httpx.HTTPError, ValueError):
+                failures = self.failures.get(provider, 0)+1
+                self.failures[provider] = failures
+                self.retry_at[provider] = time.monotonic()+min(900, 60*2**min(failures-1, 4))
+                raise
+            self.failures[provider] = 0
+            return result
+
+    async def _search(self, provider, query):
         response = await self.client.get(self.url + '/api/v2.0/indexers/' + self.indexers[provider] + '/results',
                                          params={'apikey': self.key, 'Query': query, 'Category': '2000,5000'})
         response.raise_for_status()
