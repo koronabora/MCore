@@ -122,3 +122,38 @@ def test_meter_and_error_colors_have_plain_text_fallback():
     assert monitor.line_style('CPU '+monitor.meter(95)) == 4
     assert monitor.line_style('Снимок устарел') == 4
     assert monitor.line_style('CPU '+monitor.meter(20)) == 2
+
+
+def test_queue_snapshot_distinguishes_retry_wait_and_periodic_refresh(tmp_path):
+    store = Store(tmp_path)
+    with store.connect() as db:
+        for rid,due,completed,attempts in (('fresh',11000,9900,0),('retry',11000,0,2),('refresh',9000,5000,0)):
+            db.execute('INSERT INTO sync_jobs VALUES (?,?,?,?,?,?,?,?)',(rid,'detail','rutracker',json.dumps({'release':rid}),due,attempts,'failure' if attempts else '',completed))
+        db.execute('INSERT INTO identity_rechecks VALUES (?,?,?,?,?)',('retry',9000,0,'','failure'))
+        db.execute('INSERT INTO identity_rechecks VALUES (?,?,?,?,?)',('fresh',9000,9500,'movie',''))
+        db.execute('INSERT INTO source_index_jobs VALUES (?,?,?,?,?)',('file',11000,3,'timeout',0))
+        db.execute('INSERT INTO source_index_jobs VALUES (?,?,?,?,?)',('done',11000,0,'',9800))
+    writer = store.connect()
+    try:
+        writer.execute('BEGIN IMMEDIATE')
+        writer.execute("UPDATE source_index_jobs SET completed=10000 WHERE release='file'")
+        data = monitor.queue_activity(store.path,10000)
+    finally:
+        writer.rollback(); writer.close()
+    rows = {r['kind']:r for r in data['rows']}
+    assert (rows['detail']['total'],rows['detail']['pending'],rows['detail']['ready'],rows['detail']['retrying'],rows['detail']['success_hour']) == (3,2,1,1,1)
+    assert rows['recheck']['pending']==1 and rows['recheck']['ready']==0 and rows['recheck']['success_hour']==1
+    assert rows['files']['pending']==1 and rows['files']['ready']==0
+    data['gateway']=dict(busy=False,retry_after=120,failures=2,last_error='HTTPStatusError')
+    for width in (80,120,160):
+        lines = list(monitor.queue_lines(dict(time=10000,queues=data),width))
+        assert all(len(line)==width for line in lines if line.startswith(('+','|')))
+        assert 'пауза 120с' in '\n'.join(lines)
+
+
+def test_queue_reader_does_not_create_missing_database(tmp_path):
+    import pytest
+    path = tmp_path/'missing.db'
+    with pytest.raises(sqlite3.OperationalError):
+        monitor.queue_activity(path,10000)
+    assert not path.exists()

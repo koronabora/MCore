@@ -14,6 +14,7 @@ import threading
 import time
 import tomllib
 import unicodedata
+import urllib.request
 
 
 def clean(value):
@@ -183,6 +184,92 @@ def torrent_activity(path, pid, now):
     return result
 
 
+def queue_activity(database, now):
+    """Read persisted queues; due work is not necessarily running work."""
+    db = sqlite3.connect(database.resolve().as_uri()+'?mode=ro', uri=True, timeout=.25)
+    db.row_factory = sqlite3.Row
+    try:
+        db.execute('PRAGMA query_only=ON')
+        deadline = time.monotonic()+2
+        db.set_progress_handler(lambda: int(time.monotonic()>deadline),1000)
+        db.execute('BEGIN')
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        rows = []
+        if 'sync_jobs' in tables:
+            for r in db.execute('''SELECT kind,count(*) total,
+                    sum(completed=0 OR due<=?) pending,sum(due<=?) ready,
+                    sum(attempts>0) retrying,sum(completed>?) success_hour,max(completed) last_success
+                    FROM sync_jobs GROUP BY kind''',(now,now,now-3600)):
+                rows.append(dict(r))
+        for table,kind in (('source_index_jobs','files'),('image_jobs',None)):
+            if table not in tables:
+                continue
+            group = 'kind' if kind is None else "'"+kind+"'"
+            for r in db.execute(f'''SELECT {group} kind,count(*) total,sum(completed=0) pending,
+                    sum(completed=0 AND due<=?) ready,sum(completed=0 AND attempts>0) retrying,
+                    sum(completed>?) success_hour,max(completed) last_success FROM {table} GROUP BY {group}''',(now,now-3600)):
+                rows.append(dict(r))
+        if 'identity_rechecks' in tables:
+            ready = {r[0] for r in db.execute("SELECT json_extract(payload,'$.release') FROM sync_jobs WHERE kind='detail' AND due<=?",(now,))}
+            checks = db.execute('SELECT * FROM identity_rechecks').fetchall()
+            pending = [r for r in checks if r['checked']<r['requested']]
+            rows.append(dict(kind='recheck',total=len(checks),pending=len(pending),
+                             ready=sum(r['release'] in ready for r in pending),retrying=sum(bool(r['error']) for r in pending),
+                             success_hour=sum(r['checked']>=r['requested'] and r['checked']>now-3600 for r in checks),
+                             last_success=max((r['checked'] for r in checks),default=0)))
+        next_item = None
+        if 'sync_jobs' in tables:
+            r = db.execute('''SELECT json_extract(r.data,'$.title') title,j.provider FROM
+                (SELECT payload,provider FROM sync_jobs WHERE kind='detail' AND due<=? ORDER BY (completed>0),due LIMIT 1) j
+                LEFT JOIN releases r ON r.id=json_extract(j.payload,'$.release')
+                ''',(now,)).fetchone()
+            next_item = dict(r) if r else None
+        return dict(updated=now,rows=rows,next=next_item,error='')
+    finally:
+        db.close()
+
+
+class QueueScan:
+    """Aggregate on a worker, at most once per 15 seconds; never block curses."""
+    def __init__(self, database, gateway):
+        self.database, self.gateway = database, gateway
+        self.result = dict(updated=0,rows=[],next=None,error='',gateway={})
+        self.thread = None
+        self.started = 0
+        self.stopped = False
+
+    def refresh(self):
+        if self.stopped or self.thread and self.thread.is_alive() or time.monotonic()-self.started<15:
+            return
+        self.started = time.monotonic()
+        self.thread = threading.Thread(target=self.scan,daemon=True)
+        self.thread.start()
+
+    def scan(self):
+        try:
+            result = queue_activity(self.database,time.time())
+        except (OSError,sqlite3.Error) as error:
+            self.result = dict(self.result,error=clean(error))
+            return
+        result['gateway'] = {}
+        if self.gateway:
+            try:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(self.gateway.rsplit('/',1)[0]+'/health',timeout=1) as response:
+                    result['gateway'] = json.loads(response.read(16384))
+            except (OSError,ValueError):
+                result['gateway'] = dict(unavailable=True)
+        self.result = result
+
+    def snapshot(self):
+        return self.result
+
+    def close(self):
+        self.stopped = True
+        if self.thread:
+            self.thread.join(timeout=3)
+
+
 class DiskScan:
     """Slow disk walks run off-screen, at most once per minute, at low priority."""
     def __init__(self, paths, interval):
@@ -253,6 +340,7 @@ class Monitor:
         self.disk = DiskScan({'cache': Path(config['cache_dir']), 'state': Path(config['state_dir']),
                               'backups': Path('/var/backups/mcore')}, disk_interval)
         self.previous = None
+        self.queues = QueueScan(self.database,config.get('jackett',{}).get('flaresolverr_url',''))
 
     def sample(self):
         result = {'time': time.time(), 'interface': self.interface, 'errors': []}
@@ -280,6 +368,8 @@ class Monitor:
         result['disk'] = self.disk.snapshot()
         result['cache_limit'] = self.config['cache_bytes']
         result['torrents'] = torrent_activity(Path(self.config['state_dir'])/'torrent-stats.json', current['pid'], result['time'])
+        self.queues.refresh()
+        result['queues'] = self.queues.snapshot()
         return result
 
 
@@ -346,6 +436,8 @@ def lines(snapshot, offset=0, include_torrents=True, width=140):
     yield f"RAM {meter(ram)} {percent(ram)}  {size(s['memory_total']-s['memory_available'])}/{size(s['memory_total'])}  Swap {size(s['swap_total']-s['swap_free'])}/{size(s['swap_total'])}"
     yield f"Сеть ОС [{snapshot['interface']}]: ↓ {size(r['rx'])}/с  ↑ {size(r['tx'])}/с  Диск MCore: чтение {size(r['process_read'])}/с  запись {size(r['process_write'])}/с"
     yield ''
+    yield from queue_lines(snapshot,width)
+    yield ''
     yield 'ДИСКИ (строки одного раздела не суммировать)'
     for volume in snapshot['volumes']:
         usage = 100*volume['used']/volume['total']
@@ -362,6 +454,32 @@ def lines(snapshot, offset=0, include_torrents=True, width=140):
     if include_torrents:
         yield ''
         yield from torrent_lines(snapshot, width=width)
+
+
+def queue_lines(snapshot,width=140):
+    data = snapshot.get('queues',{})
+    yield 'ОЧЕРЕДИ СКАНИРОВАНИЯ / ОБНОВЛЕНИЯ'
+    if not data.get('updated'):
+        yield 'Сбор статистики очередей…'+(' Ошибка: '+data['error'] if data.get('error') else '')
+        return
+    gate = data.get('gateway',{})
+    if gate:
+        yield ('Шлюз: недоступен' if gate.get('unavailable') else
+               f"Шлюз: {'занят' if gate.get('busy') else 'пауза' if gate.get('retry_after') else 'готов'}; пауза {gate.get('retry_after',0)}с; ошибок подряд {gate.get('failures',0)}; {gate.get('last_error') or 'без ошибки'}")
+    labels = dict(recheck='Перепроверка',detail='Описания',files='Файлы torrent',archive='Страницы',search='Поиск',poster='Постеры',screenshot='Скриншоты',screenshots='Поиск кадров')
+    order = {key:n for n,key in enumerate(labels)}
+    rows = []
+    for r in sorted(data['rows'],key=lambda r:order.get(r['kind'],99)):
+        rows.append((labels.get(r['kind'],r['kind']),f"{r['pending'] or 0}/{r['total']}",r['ready'] or 0,
+                     r['retrying'] or 0,r['success_hour'] or 0,age(r['last_success'],snapshot['time'])))
+    yield from table(('Очередь','Ждут/всего','Сейчас','Повтор','Усп/ч','Успех'),rows,[max(8,width-66),14,8,7,7,11])
+    yield 'Сейчас = готовы к попытке, не активные; Усп/ч = успешные задания за час.'
+    yield 'Перепроверка входит в описания; повторы входят в ожидание.'
+    if data.get('next'):
+        yield 'Ближайшее описание: '+clean(data['next'].get('title') or '—')
+    yield 'Снимок очередей: '+age(data['updated'],snapshot['time'])+' (обновление раз в 15с)'
+    if data.get('error'):
+        yield 'Очереди: ошибка, показан прошлый снимок: '+data['error']
 
 
 def torrent_lines(snapshot, offset=0, include_metadata=False, width=140):
@@ -409,7 +527,7 @@ def torrent_lines(snapshot, offset=0, include_metadata=False, width=140):
 def line_style(text):
     if any(word in text.lower() for word in ('ошибка', 'недоступ', 'не слушает', 'устарел', 'failed')):
         return 4
-    if text.startswith(('+', '| Название', '| Пользователь', 'MCORE', 'ПОЛЬЗОВАТЕЛИ', 'ДИСКИ')):
+    if text.startswith(('+', '| Название', '| Пользователь', 'MCORE', 'ПОЛЬЗОВАТЕЛИ', 'ДИСКИ', 'ОЧЕРЕДИ')):
         return 1
     if text.startswith('|'):
         return 2 if '100.0%' in text or 'Раздача' in text else 1
@@ -446,7 +564,9 @@ def interactive(screen, monitor, interval, view='server', color=True):
         if snapshot:
             screen.erase()
             height, width = screen.getmaxyx()
-            content = list(torrent_lines(snapshot, offset, include_metadata, width-1) if view == 'torrents' else user_lines(snapshot, offset, width-1) if view == 'users' else lines(snapshot, offset, include_torrents=False, width=width-1))
+            content = list(torrent_lines(snapshot, offset, include_metadata, width-1) if view == 'torrents' else user_lines(snapshot, offset, width-1) if view == 'users' else lines(snapshot, include_torrents=False, width=width-1))
+            if view == 'server':
+                content = content[offset:]
             for row, text in enumerate(content[:max(0, height-1)]):
                 try:
                     attr = curses.color_pair(line_style(text)) if color else 0
@@ -475,7 +595,7 @@ def interactive(screen, monitor, interval, view='server', color=True):
         elif key in (ord('r'), ord('R')):
             paused, due = False, 0
         elif key == curses.KEY_DOWN and snapshot:
-            count = len([r for r in snapshot['torrents']['rows'] if include_metadata or not r.get('metadata_only')]) if view == 'torrents' else len(snapshot['users'])
+            count = len([r for r in snapshot['torrents']['rows'] if include_metadata or not r.get('metadata_only')]) if view == 'torrents' else len(list(lines(snapshot,include_torrents=False))) if view == 'server' else len(snapshot['users'])
             offset = min(max(0, count-1), offset+1)
         elif key == curses.KEY_UP:
             offset = max(0, offset-1)
@@ -506,11 +626,15 @@ def main():
                 if monitor.disk.thread:
                     monitor.disk.thread.join(timeout=21)
                 snapshot['disk'] = monitor.disk.snapshot()
+                if monitor.queues.thread:
+                    monitor.queues.thread.join(timeout=3)
+                snapshot['queues'] = monitor.queues.snapshot()
                 print(json.dumps(snapshot, ensure_ascii=False, indent=2) if args.json else '\n'.join(torrent_lines(snapshot) if args.view == 'torrents' else user_lines(snapshot) if args.view == 'users' else lines(snapshot)))
             else:
                 curses.wrapper(interactive, monitor, args.interval, args.view, not args.no_color and 'NO_COLOR' not in os.environ)
         finally:
             monitor.disk.close()
+            monitor.queues.close()
     except KeyboardInterrupt:
         pass
     except (OSError, ValueError, KeyError, subprocess.SubprocessError, curses.error) as error:
