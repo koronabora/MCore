@@ -34,6 +34,10 @@ install -m 0755 "$ROOT/deploy/mcore-admin" /usr/local/sbin/mcore-admin
 install -d -m 0755 /opt/mcore/tools
 install -m 0644 "$ROOT/deploy/mcore-top.py" /opt/mcore/tools/mcore-top.py
 install -m 0755 "$ROOT/deploy/mcore-top" /usr/local/sbin/mcore-top
+install -m 0644 "$ROOT/deploy/mcore-monitor.service" /etc/systemd/system/
+if [ ! -f /etc/mcore/monitor.toml ]; then
+    install -m 0640 -o root -g mcore "$ROOT/deploy/monitor.example.toml" /etc/mcore/monitor.toml
+fi
 systemctl daemon-reload
-systemctl enable mcore.service mcore-torapi.service
-systemctl restart mcore-torapi.service mcore.service
+systemctl enable mcore.service mcore-torapi.service mcore-monitor.service
+systemctl restart mcore-torapi.service mcore.service mcore-monitor.service

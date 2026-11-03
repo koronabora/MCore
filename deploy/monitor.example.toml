@@ -1,0 +1,12 @@
+[monitor]
+interval = 60
+tracker_interval = 900
+disk_free_gib = 10
+stall_seconds = 3600
+reminder_seconds = 21600
+summary_seconds = 21600
+
+[telegram]
+enabled = false
+token_file = "/etc/mcore/telegram-token"
+chat_id = 0

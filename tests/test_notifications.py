@@ -1,0 +1,215 @@
+import asyncio
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+
+from mcore.health import Alerts, TrackerChecks, findings, report, save_json
+from mcore.notifications import DeliveryError, Telegram, chunks, command_reply
+
+
+def test_alerts_retry_delivery_survive_restart_and_require_recovery_confirmation(tmp_path):
+    alerts = Alerts({}, reminder=100)
+    alerts.observe({'disk': 'No space'}, 1)
+    assert not list(alerts.pending(1))
+    alerts.observe({'disk': 'No space'}, 2)
+    assert list(alerts.pending(2)) == [('disk', False, '⚠️ MCore: No space')]
+    # Failed Telegram sends must not acknowledge the incident.
+    save_json(tmp_path/'state.json', alerts.state)
+    restored = Alerts(json.loads((tmp_path/'state.json').read_text()), reminder=100)
+    assert list(restored.pending(3))
+    restored.delivered('disk', False, 3)
+    assert not list(restored.pending(4))
+    assert list(restored.pending(104))
+    restored.observe({}, 105)
+    assert not list(restored.pending(105))
+    restored.observe({}, 106)
+    assert list(restored.pending(106))[0][1] is True
+    restored.delivered('disk', True, 106)
+    assert not restored.state
+
+
+def test_temporary_problem_never_produces_recovery_message():
+    alerts = Alerts({})
+    alerts.observe({'api': 'down'}, 1)
+    alerts.observe({}, 2)
+    assert not alerts.state and not list(alerts.pending(2))
+
+
+def test_tracker_auth_failure_and_success_and_shared_gateway_deferral(tmp_path):
+    key = tmp_path/'key'
+    key.write_text('secret')
+    state, calls = {}, []
+    stage = {'value': 'busy'}
+    def respond(request):
+        calls.append(request.url.path)
+        if request.url.path == '/health':
+            return httpx.Response(200, json={'busy': stage['value']=='busy', 'retry_after': 0})
+        assert request.url.params['apikey'] == 'secret'
+        if stage['value'] == 'auth':
+            return httpx.Response(200, json={'Indexers':[{'Error':'Введите код подтверждения secret'}], 'Results':[]})
+        return httpx.Response(200, json={'Indexers':[], 'Results':[]})
+    checker = TrackerChecks({'providers':['rutracker'], 'jackett':{'api_key_file':str(key), 'url':'http://jackett', 'flaresolverr_url':'http://gate/v1'}}, state)
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            await checker.check(client, 1000)
+            assert calls == ['/health'] and 'checked' not in state['rutracker']
+            stage['value'] = 'auth'
+            await checker.check(client, 1001)
+            assert state['rutracker']['status'] == 'auth'
+            assert 'secret' not in json.dumps(state)
+            calls.clear()
+            await checker.check(client, 1100)
+            assert not calls
+            stage['value'] = 'busy'
+            await checker.check(client, 2000)
+            assert state['rutracker']['status'] == 'auth'  # no false recovery
+            stage['value'] = 'ok'
+            await checker.check(client, 2001)
+            assert state['rutracker']['status'] == 'ok'
+            assert state['rutracker']['success'] == 2001  # zero results is a valid search
+    asyncio.run(run())
+
+
+def test_tracker_failure_does_not_reuse_old_result_count(tmp_path):
+    key = tmp_path/'key'
+    key.write_text('secret')
+    state = {'rutracker': {'status':'ok','results':34,'checked':1,'success':1}}
+    checker = TrackerChecks({'providers':['rutracker'], 'jackett':{'api_key_file':str(key), 'url':'http://jackett'}}, state)
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(503))) as client:
+            await checker.check(client, 2000)
+    asyncio.run(run())
+    assert state['rutracker']['status'] == 'error'
+    assert state['rutracker']['success'] == 1
+    assert state['rutracker'].get('results') is None
+
+
+def test_authorization_ignores_other_chats_bots_and_noncommands():
+    snapshot = {'time':100, 'problems':{'api':'down'}}
+    def update(chat, text, bot=False):
+        return {'message':{'chat':{'id':chat}, 'text':text, 'from':{'is_bot':bot}}}
+    assert command_reply(update(12,'/alerts'), 99, snapshot) is None
+    assert command_reply(update(99,'/alerts',True), 99, snapshot) is None
+    assert command_reply(update(99,'hello'), 99, snapshot) is None
+    assert command_reply(update(99,'/alerts@mybot'), 99, snapshot) == 'down'
+    assert '/trackers' in command_reply(update(99,'/start'),99,snapshot)
+
+
+def test_unicode_chunking_and_plain_text_telegram_delivery():
+    text = '🎬'*4000+'<movie & title>'
+    parts = list(chunks(text))
+    assert ''.join(parts) == text
+    assert all(len(part.encode('utf-16-le'))//2 <= 3800 for part in parts)
+    received = []
+    def respond(request):
+        received.append(json.loads(request.content))
+        return httpx.Response(200,json={'ok':True,'result':{'message_id':1}})
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            await Telegram(client,'123:secret',99).send(text)
+    asyncio.run(run())
+    assert all(r['chat_id']==99 and 'parse_mode' not in r for r in received)
+    assert ''.join(r['text'] for r in received) == text
+
+
+def test_telegram_rate_limit_is_respected_and_secrets_not_propagated():
+    calls = []
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(429,json={'ok':False,'parameters':{'retry_after':60}})
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            bot = Telegram(client,'123:secret',99)
+            for _ in range(2):
+                with pytest.raises(DeliveryError) as caught:
+                    await bot.send('test')
+                assert 'secret' not in str(caught.value)
+            assert len(calls)==1
+    asyncio.run(run())
+
+
+def test_telegram_transport_exception_hides_token():
+    def respond(request):
+        raise httpx.ConnectError(str(request.url))
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            with pytest.raises(DeliveryError) as caught:
+                await Telegram(client,'123:secret',99).send('test')
+            assert 'secret' not in str(caught.value)
+            assert caught.value.__suppress_context__
+    asyncio.run(run())
+
+
+def test_disk_errors_stalled_work_and_readonly_monitor_data():
+    snapshot = {'time':5000, 'service':{'ActiveState':'active'}, 'api_ok':True,
+                'volumes':[{'path':'/','device':1,'free':0}, {'path':'/cache','device':1,'free':0}],
+                'queues':{'updated':5000,'rows':[{'kind':'detail','ready':1,'last_success':1}]},
+                'trackers':{}, 'torrents':{'stale':False,'rows':[]}}
+    problems = findings(snapshot, {'started':1}, 5000)
+    assert set(problems)=={'disk:/','queue:detail'}
+    snapshot['queues']['rows'][0]['ready'] = 0
+    assert 'queue:detail' not in findings(snapshot, {'started':1},5000)
+
+
+def test_torrent_report_uses_actual_percent_and_hides_stale_speeds():
+    snapshot = {'time':100, 'torrents':{'stale':False,'rows':[dict(name='Movie',percent=42.5,download_rate=2048)]}}
+    assert '42.5%' in report(snapshot,'torrents')
+    assert '2.0 KiB' in report(snapshot,'torrents')
+    snapshot['torrents']['stale'] = True
+    assert '2.0 KiB' not in report(snapshot,'torrents')
+
+
+def test_command_polling_persists_offset_and_replies_only_to_allowed_chat(tmp_path, monkeypatch):
+    from mcore import notifications
+    monkeypatch.setattr(notifications, 'Collector', lambda *args: None)
+    watcher = notifications.Watcher({'providers':[]},{},tmp_path,'unused')
+    watcher.snapshot = {'time':100,'problems':{'api':'API failed'}}
+    sent, offsets = [], []
+    def respond(request):
+        payload = json.loads(request.content)
+        if request.url.path.endswith('/sendMessage'):
+            sent.append(payload)
+            return httpx.Response(200,json={'ok':True,'result':{}})
+        offsets.append(payload['offset'])
+        if payload['offset']:
+            raise asyncio.CancelledError()
+        return httpx.Response(200,json={'ok':True,'result':[
+            {'update_id':10,'message':{'chat':{'id':7},'text':'/alerts'}},
+            {'update_id':11,'message':{'chat':{'id':99},'text':'/alerts'}}]})
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            with pytest.raises(asyncio.CancelledError):
+                await watcher.command_loop(Telegram(client,'123:secret',99))
+    asyncio.run(run())
+    assert offsets == [0,12]
+    assert len(sent)==1 and sent[0]['chat_id']==99 and sent[0]['text']=='API failed'
+    assert json.loads((tmp_path/'state.json').read_text())['offset']==12
+
+
+def test_monitor_loop_retries_failed_alert_then_sends_recovery(tmp_path, monkeypatch):
+    from mcore import notifications
+    monkeypatch.setattr(notifications, 'Collector', lambda *args: None)
+    watcher = notifications.Watcher({'providers':[]},{},tmp_path,'unused')
+    watcher.state['summary_sent'] = 10**12
+    count, attempts = [0], []
+    async def sample():
+        count[0] += 1
+        return {'problems':{'disk':'No space'} if count[0]<=3 else {}}
+    async def sleep(_):
+        if count[0]>=5:
+            raise asyncio.CancelledError()
+    class Bot:
+        async def send(self,text):
+            attempts.append(text)
+            if len(attempts)==1:
+                raise DeliveryError('offline')
+    watcher.sample = sample
+    monkeypatch.setattr(notifications.asyncio,'sleep',sleep)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(watcher.monitor_loop(Bot()))
+    assert len(attempts)==3
+    assert attempts[0]==attempts[1]
+    assert 'устранена' in attempts[2]
+    assert not json.loads((tmp_path/'state.json').read_text())['alerts']

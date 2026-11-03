@@ -1,0 +1,26 @@
+[Unit]
+Description=MCore independent health checks and Telegram notifications
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mcore
+Group=mcore
+SupplementaryGroups=systemd-journal
+WorkingDirectory=/opt/mcore/app
+ExecStart=/opt/mcore/venv/bin/python -m mcore.notifications
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=15
+StateDirectory=mcore-monitor
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/mcore-monitor
+
+[Install]
+WantedBy=multi-user.target
