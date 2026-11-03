@@ -13,7 +13,7 @@ from .metadata import Metadata, clean_description
 from .images import ImageCache
 from .identity import compatible, event_key
 from .relocation import moved
-from . import episodes
+from . import episodes, series_numbering
 
 log = logging.getLogger(__name__)
 
@@ -83,12 +83,19 @@ def normalize(provider, row):
     resolution = re.search(r'\b(2160|1080|720|576|480)[piр]?\b', title, re.I)
     dimensions = re.search(r'\b\d{3,4}\s*[xх×]\s*(\d{3,4})\b', title, re.I)
     source = re.search(r'(?i)\b(?:UHD\s*BDRemux|BDRemux|BDRip|Blu-?Ray(?:\s*Remux)?|WEB-?DL|WEBRip|HDRip|HDTV|DVDRip|DVD[-59]?|CAMRip|TS)\b', title)
+    numbering = series_numbering.parse(title)
+    season_label = ','.join(map(str,numbering['seasons']))
+    if len(numbering['seasons']) > 1 and numbering['seasons'] == list(range(numbering['seasons'][0],numbering['seasons'][-1]+1)):
+        season_label = f"{numbering['seasons'][0]}-{numbering['seasons'][-1]}"
     return {'id': provider + ':' + rid, 'movie': hashlib.sha256(identity.encode()).hexdigest()[:24], 'parser_version': 7,
+            'title_origin': row.get('TitleOrigin', 'indexer'),
+            **({'tracker_title': title} if row.get('TitleOrigin') in ('tracker-list','tracker-detail') else {'indexer_title': title}),
+            'numbering': numbering,
             'title_aliases': aliases,
             'provider': provider, 'source_id': rid, 'title': clean, 'release_title': title,
             'year': year[0] if year else '', 'director': '', 'description': '', 'poster': '',
             'resolution': resolution[1] + ('i' if resolution[0].lower().endswith('i') else 'p') if resolution else dimensions[0] if dimensions else '2160p' if re.search(r'(?i)\b(?:4K|UHD)\b', title) else 'N\\A',
-            'series': series, 'cycle': cycle, 'season': next((g for g in season.groups() if g), '') if season else '',
+            'series': series, 'cycle': cycle, 'season': season_label or (next((g for g in season.groups() if g), '') if season else ''),
             'size': str(row.get('Size') or row.get('size') or ''),
             'seeds': number(row.get('Seeds', row.get('seeds', 0))),
             'peers': number(row.get('Peers', row.get('peers', 0))),
@@ -180,10 +187,14 @@ class Catalog:
             prior = db.execute('SELECT data FROM releases WHERE id=?', (item['id'],)).fetchone()
             if prior:
                 old = json.loads(prior['data'])
-                if old.get('parser_version') == 7 and old.get('detail_verified') and 'metadata_at' not in item:
-                    for field in ('title', 'release_title', 'title_aliases', 'movie', 'series', 'season'):
+                if (old.get('tracker_title') and item.get('title_origin') == 'indexer'
+                        or old.get('title_origin') == 'tracker-detail' and item.get('title_origin') != 'tracker-detail'
+                        or old.get('parser_version') == 7 and old.get('detail_verified') and 'metadata_at' not in item and not item.get('tracker_title')):
+                    for field in ('title', 'release_title', 'title_aliases', 'movie', 'series', 'season', 'tracker_title', 'title_origin', 'numbering'):
+                        if field not in old:
+                            continue
                         item[field] = old[field]
-                    item['detail_verified'] = True
+                    item['detail_verified'] = old.get('detail_verified', False)
                 if item.get('parser_version') == old.get('parser_version') and item['movie'] in old.get('movie_aliases', []):
                     item['movie'] = old['movie']
                 item['movie_aliases'] = list(dict.fromkeys(old.get('movie_aliases', []) + [old['movie']]))
@@ -196,6 +207,8 @@ class Catalog:
                 for field in ('metadata_at', 'dimensions', 'torrent_id', 'external_ids', 'screenshots_at', 'detail_series'):
                     if field not in item and field in old:
                         item[field] = old[field]
+                if 'indexer_title' not in item and old.get('indexer_title'):
+                    item['indexer_title'] = old['indexer_title']
                 if item.get('dimensions') and ('не указано' in item['resolution'].lower() or item['resolution'] == 'N\\A'):
                     item['resolution'] = item['dimensions']
             before = item['movie']
@@ -446,11 +459,14 @@ class Catalog:
                     item = self.release(rid)
                     if item.get('metadata_at', 0) < time.time()-86400:
                         try:
-                            item.update(await self.metadata.detail(item['provider'], item['source_id']))
+                            detail = await self.metadata.detail(item['provider'], item['source_id'])
+                            if not detail.get('detail_title'):
+                                raise ValueError('Tracker title missing; retain cached release')
+                            item.update({k:v for k,v in detail.items() if v or k == 'detail_title'})
                             if item.get('detail_title'):
-                                parsed = normalize(item['provider'], {'Id': item['source_id'], 'Title': item.pop('detail_title'), 'series': item.get('detail_series')})
+                                parsed = normalize(item['provider'], {'Id': item['source_id'], 'Title': item.pop('detail_title'), 'series': item.get('detail_series'), 'TitleOrigin': 'tracker-detail'})
                                 if parsed:
-                                    for field in ('title', 'title_aliases', 'movie', 'series', 'season', 'release_title'):
+                                    for field in ('title', 'title_aliases', 'movie', 'series', 'season', 'release_title', 'tracker_title', 'title_origin', 'numbering'):
                                         item[field] = parsed[field]
                             item['metadata_at'] = time.time()
                             item['detail_verified'] = True

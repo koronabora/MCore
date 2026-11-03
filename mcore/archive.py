@@ -67,6 +67,8 @@ def parse(provider, html, path):
                     pages.append(int(values['start'][0]))
             if pages:
                 links.update(f'/forum/viewforum.php?f={forum}&start={p}' for p in pages)
+    for row in rows:
+        row['TitleOrigin'] = 'tracker-list'
     return rows, sorted(links)
 
 
@@ -75,9 +77,33 @@ def section(provider, path):
     return ('category:'+values.get('c',['root'])[0]) if provider == 'kinozal' else ('forum:'+values.get('f',['root'])[0])
 
 
-async def page(metadata, provider, path):
-    valid = r'/browse\.php\?c=(?:1|1001|1002|1003|1006)&page=\d+' if provider == 'kinozal' else r'/forum/(?:index\.php|viewforum\.php\?f=\d+(?:&start=\d+)?)'
+def sections(provider, html, path):
+    """Discover actual tracker section names, including serial subforums."""
+    soup = BeautifulSoup(html, 'html.parser')
+    found = []
+    if provider == 'kinozal':
+        for option in soup.select('select[name="c"] option'):
+            value=option.get('value',''); title=option.get_text(' ',strip=True)
+            if value in ('1001','45','46','1003','20','21','22'):
+                found.append(dict(path=f'/browse.php?c={value}&page=0',title=title,series=True))
+    else:
+        for link in soup.select('.forumlink a[href], .subforums a[href]'):
+            match=re.search(r'viewforum\.php\?f=(\d+)',link['href'])
+            if not match:
+                continue
+            category=link.find_parent(id=re.compile(r'^c-\d+$'))
+            title=link.get_text('',strip=True)
+            if re.search(r'(?i)помощ|обсуж|^переводы:|^звуковые дорожки|^авторский перевод|^закадровый перевод|заявк|предложен|подборки ссылок|акт[её]р|режисс[её]р|саундтрек|озвуч',title):
+                continue
+            serial=bool(category and category.get('id')=='c-18' or re.search(r'(?i)сериал|аниме|мультфильм|мультсериал',title))
+            found.append(dict(path='/forum/viewforum.php?f='+match[1],title=title,series=serial))
+    return found
+
+
+async def page(metadata, provider, path, include_sections=False):
+    valid = r'/browse\.php\?c=(?:1|20|21|22|45|46|1001|1002|1003|1006)&page=\d+' if provider == 'kinozal' else r'/forum/(?:index\.php|viewforum\.php\?f=\d+(?:&start=\d+)?)'
     if not re.fullmatch(valid, path):
         raise ValueError('Invalid archive cursor')
     html = await metadata.html(provider, path)
-    return parse(provider, html, path)
+    result = parse(provider, html, path)
+    return (*result, sections(provider,html,path)) if include_sections else result

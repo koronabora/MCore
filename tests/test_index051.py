@@ -92,9 +92,9 @@ def test_archive_progress_and_first_pass_priority(tmp_path, monkeypatch):
         assert sum(s['pages_visited'] for s in progress['sections'])==1
         assert sum(s['pending_first_pass'] for s in progress['sections'])==4
         visited=[]
-        async def page(metadata,provider,path):
+        async def page(metadata,provider,path,include_sections=False):
             visited.append(path)
-            return [],[]
+            return ([],[],[]) if include_sections else ([],[])
         monkeypatch.setattr(archive,'page',page)
         await sync.step()
         with catalog.store.connect() as db:

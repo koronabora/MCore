@@ -49,6 +49,8 @@ class Synchronizer:
             images = dict(db.execute('SELECT count(*) total,sum(completed>0) completed,sum(completed=0 AND attempts>0) retrying FROM image_jobs').fetchone())
             sources = dict(db.execute('SELECT count(*) total,sum(completed>0) completed,sum(completed=0 AND due<=?) ready,sum(completed=0 AND due>?) waiting,sum(completed=0 AND attempts>0) retrying FROM source_index_jobs', (time.time(),time.time())).fetchone())
             rechecks = dict(db.execute("SELECT count(*) total,sum(checked>=requested) completed,sum(error<>'') retrying FROM identity_rechecks").fetchone())
+            series_rechecks = dict(db.execute("SELECT count(*) total,coalesce(sum(checked>=requested),0) completed,coalesce(sum(error<>''),0) retrying FROM series_rechecks").fetchone())
+            section_names = {(r['provider'],r['section']):dict(r) for r in db.execute('SELECT * FROM archive_sections')}
             providers = [dict(r) for r in db.execute("SELECT json_extract(data,'$.provider') provider,count(*) releases FROM releases GROUP BY provider")]
             pages = db.execute("SELECT provider,payload,completed,attempts,error,due FROM sync_jobs WHERE kind='archive'").fetchall()
             seen = {(r['provider'],r['section']):r['total'] for r in db.execute('SELECT provider,section,count(*) total FROM archive_seen GROUP BY provider,section')}
@@ -63,10 +65,13 @@ class Synchronizer:
             if page['attempts']:
                 entry['last_error'] = page['error']
         for entry in sections.values():
+            info=section_names.get((entry['provider'],entry['section']),{})
+            entry['title']=info.get('title','')
+            entry['series']=bool(info.get('series'))
             entry['pending_first_pass'] = entry['pages_discovered']-entry['pages_visited']
             entry['discovered_pages_visited'] = entry['pending_first_pass']==0 and entry['retrying']==0
         return {'known_releases': known, 'last_success': last, 'jobs': [dict(r) for r in rows], 'interval_seconds': self.catalog.config['sync_seconds'],
-                'file_index': dict(files), 'image_cache': images, 'source_jobs': sources, 'identity_rechecks': rechecks, 'providers': providers, 'sections': list(sections.values()),
+                'file_index': dict(files), 'image_cache': images, 'source_jobs': sources, 'identity_rechecks': rechecks, 'series_rechecks': series_rechecks, 'providers': providers, 'sections': list(sections.values()),
                 'coverage_note': 'Counts cover discovered pages, not a claim that every tracker release is indexed.'}
 
     async def step(self):
@@ -97,16 +102,26 @@ class Synchronizer:
                 if item and item.get('detail_verified'):
                     with self.store.connect() as db:
                         db.execute("UPDATE identity_rechecks SET checked=?,movie=?,error='' WHERE release=? AND requested<=?", (time.time(),item['movie'],item['id'],item.get('metadata_at',0)))
+                        if item.get('title_origin') == 'tracker-detail':
+                            db.execute("UPDATE series_rechecks SET checked=?,error='' WHERE release=? AND requested<=?", (time.time(),item['id'],item.get('metadata_at',0)))
                 if item and provider == 'kinozal' and not item.get('screenshots'):
                     with self.store.connect() as db:
                         self.enqueue(db, 'screenshots', provider, {'release': item['id']})
             elif job['kind'] == 'screenshots':
                 await self.catalog.refresh_screenshots(payload['release'])
             else:
-                rows, links = await archive.page(self.catalog.metadata, provider, payload['path'])
+                rows, links, sections = await archive.page(self.catalog.metadata, provider, payload['path'], include_sections=True)
                 from .catalog import normalize
                 fingerprint = hashlib.sha256(json.dumps([r['Id'] for r in rows]).encode()).hexdigest()
                 with self.store.connect() as db:
+                    parent=db.execute('SELECT series FROM archive_sections WHERE provider=? AND section=?',(provider,archive.section(provider,payload['path']))).fetchone()
+                    for entry in sections:
+                        serial=bool(entry['series'] or parent and parent['series'])
+                        db.execute('''INSERT INTO archive_sections VALUES (?,?,?,?,?,?) ON CONFLICT(provider,section)
+                            DO UPDATE SET title=excluded.title,series=max(archive_sections.series,excluded.series),updated=excluded.updated''',
+                            (provider,archive.section(provider,entry['path']),entry['path'],entry['title'],int(serial),time.time()))
+                        if serial:
+                            self.enqueue(db,'archive',provider,{'path':entry['path']})
                     if rows:
                         db.execute('INSERT OR IGNORE INTO sync_state VALUES (?,?)', ('fingerprint:'+provider+fingerprint, payload['path']))
                     for row in rows:
@@ -127,6 +142,7 @@ class Synchronizer:
                 db.execute('UPDATE sync_jobs SET attempts=attempts+1,error=?,due=? WHERE id=?', (type(error).__name__, time.time()+delay, job['id']))
                 if job['kind'] == 'detail':
                     db.execute('UPDATE identity_rechecks SET error=? WHERE release=?', (type(error).__name__,payload['release']))
+                    db.execute('UPDATE series_rechecks SET error=? WHERE release=?', (type(error).__name__,payload['release']))
         self.catalog.sync_status = self.progress()
         return True
 
