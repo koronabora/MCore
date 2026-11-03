@@ -4,6 +4,9 @@ import json
 import hashlib
 
 
+SOURCE_CATALOG_VERSION = 2
+
+
 def identify(name, release):
     normalized = name.replace('\\', '/')
     film = re.search(r'(?i)(?:фильм|film)\s*[._ -]*(\d{1,3})', normalized)
@@ -11,7 +14,7 @@ def identify(name, release):
     if release.get('cycle') and film:
         number = int(part[1]) if part else 1
         return f'film{int(film[1]):03}part{number:03}', int(film[1]), number
-    if re.search(r'(?i)S\d+[ ._-]*E\d+(?:[ ._-]+E?\d+|E\d+)', normalized):
+    if re.search(r'(?i)S\d+[ ._-]*E\d+(?:[ ._-]+E?\d+(?![\da-z])|E\d+)', normalized):
         return '', None, None
     # Some releases use ep.-06x13 for episode 6 of 13, not season 6/episode 13.
     numbered = re.search(r'(?i)\bep[._ -]+(\d{1,4})x(\d{1,4})(?!\d)', normalized.rsplit('/', 1)[-1])
@@ -72,7 +75,7 @@ def version(store, releases, aliases, uid):
         totals = [tuple(r) for r in db.execute(f'SELECT * FROM season_metadata WHERE movie IN ({movies}) ORDER BY movie,season', aliases)]
         external = [tuple(r) for r in db.execute(f'SELECT * FROM external_episodes WHERE movie IN ({movies}) ORDER BY movie,episode', aliases)]
     stable = [{k:v for k,v in r.items() if k not in ('seeds','peers','availability_checked_at','checked_at','metadata_at','screenshots_at','search_queries')} for r in sorted(releases,key=lambda r:r['id'])]
-    return hashlib.sha256(json.dumps([stable,revisions,history,totals,external],sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+    return hashlib.sha256(json.dumps([SOURCE_CATALOG_VERSION,stable,revisions,history,totals,external],sort_keys=True,ensure_ascii=False).encode()).hexdigest()
 
 
 def pending(store, releases):
@@ -127,25 +130,50 @@ def catalog(store, releases, aliases, uid):
         # Reinterpret cached manifests as well as newly indexed torrents.
         identity, season, number = identify(file['name'], by_release[row['release']])
         if identity:
+            for prior in (file['episode'], f"file:{file['torrent']}:{file['index']}"):
+                if prior in progress and (identity not in progress or progress[prior]['updated'] > progress[identity]['updated']):
+                    progress[identity] = progress[prior]
+                if latest == prior:
+                    latest = identity
             file.update(episode=identity, season=season, number=number)
             by_release[row['release']]['series'] = True
         manifests.setdefault(row['release'], []).append(file)
         key = file['episode']
         item = groups.setdefault(key, dict(id=key, season=file['season'], number=file['number'], name=file['name'], sources=[], position=0, completed=False, last_watched=key == latest))
         item['sources'].append(file)
+        item['last_watched'] = key == latest
         if key in progress:
             item.update({k: progress[key][k] for k in ('position', 'duration', 'completed')})
-    # An explicit "episodes 1-N of N" in a single-season release is evidence of the total.
+    # Tracker releases can use different season/part numbering. A source's own
+    # declared total takes precedence over totals inferred from other releases.
+    declared = {}
     for release in releases:
+        counts = declared.setdefault(release['id'], {})
         season = str(release.get('season', ''))
-        match = re.search(r'(?i)(?:сери[ияй]|episodes?)\s*[: ]*1\s*[-–]\s*(\d+)\s*(?:из|of)\s*(\d+)', release.get('release_title', ''))
-        if season.isdigit() and match and match[1] == match[2] and int(match[2]) <= 1000:
-            totals[int(season)] = max(totals.get(int(season), 0), int(match[2]))
+        manifest_seasons = {f['season'] for f in manifests.get(release['id'], []) if f['season'] is not None and f['season'] > 0}
+        single_season = len(manifest_seasons) <= 1
+        if not season:
+            known = {f['season'] for f in manifests.get(release['id'], [])}
+            if len(known) == 1 and None not in known:
+                season = str(next(iter(known)))
+        match = re.search(r'(?i)(?:сери[ияй]|episodes?|\bE)\s*[: ]*(?:0*1\s*[-–]\s*E?)?(\d{1,4})\s*(?:из\s*|of\s*|\(\s*)(\d{1,4})(?!\w)', release.get('release_title', ''))
+        if not match:
+            match = re.search(r'(?i)(?<!\d)(?:0*1\s*[-–]\s*)?(\d{1,4})\s*сери[ияй]\s*(?:из|of)\s*(\d{1,4})(?!\w)', release.get('release_title', ''))
+        compact = re.search(r'(?i)\bS(\d{1,3})[ ._-]*E0*1\s*[-–]\s*E?(\d{1,4})\s*(?:из|of|\()\s*(\d{1,4})(?!\w)', release.get('release_title', ''))
+        if (single_season and season.isdigit() and compact and int(compact[1]) == int(season)
+                and 0 < int(compact[2]) <= int(compact[3]) <= 1000):
+            counts[int(season)] = int(compact[3])
+            if int(compact[2]) == int(compact[3]):
+                totals[int(season)] = max(totals.get(int(season), 0), int(compact[3]))
+        if single_season and season.isdigit() and match and 0 < int(match[1]) <= int(match[2]) <= 1000:
+            counts[int(season)] = max(counts.get(int(season), 0), int(match[2]))
+            if int(match[1]) == int(match[2]):
+                totals[int(season)] = max(totals.get(int(season), 0), int(match[2]))
         # A complete multi-season pack must prove both its declared total and
         # contiguous episode numbering in every declared season. Duplicate cuts
         # of one episode do not count as additional episodes.
         span = re.fullmatch(r'(\d+)\s*[-–]\s*(\d+)', season)
-        if span and match and match[1] == match[2] and 0 < int(match[2]) <= 1000:
+        if span and match and int(match[1]) == int(match[2]) and 0 < int(match[2]) <= 1000:
             first, last = map(int, span.groups())
             files = manifests.get(release['id'], [])
             numbers = {}
@@ -157,11 +185,16 @@ def catalog(store, releases, aliases, uid):
                     and all(ns == set(range(1, len(ns)+1)) for ns in numbers.values())
                     and all(f['season'] is not None and f['number'] is not None for f in files)):
                 for n, ns in numbers.items():
+                    counts[n] = len(ns)
                     totals.setdefault(n, len(ns))
     complete = {}
     for rid, files in manifests.items():
-        complete[rid] = [season for season, count in totals.items() if count > 0 and
-                         {f['number'] for f in files if f['season'] == season and f['number'] is not None} >= set(range(1, count+1))]
+        complete[rid] = []
+        for season, count in (totals | declared.get(rid, {})).items():
+            numbers = {f['number'] for f in files if f['season'] == season and f['number'] is not None}
+            expected = set(range(1, count+1))
+            if count > 0 and numbers >= expected:
+                complete[rid].append(season)
     return dict(works=sorted(groups.values(), key=lambda x: (x['season'] if x['season'] is not None else 9999, x['number'] if x['number'] is not None else 9999, x['name'])),
                 complete_seasons=complete, season_totals=totals,
                 indexed_releases=list(manifests), indexing=pending(store, releases),
