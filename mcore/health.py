@@ -2,12 +2,44 @@
 import importlib.util
 import json
 import os
+import re
 from pathlib import Path
 import ssl
 import subprocess
 import time
 
 import httpx
+
+
+def redact_log(value, secrets=()):
+    text = str(value)
+    for secret in sorted((s for s in secrets if s), key=len, reverse=True):
+        text = text.replace(secret, '[скрыто]')
+    text = re.sub(r'\d{5,}:[A-Za-z0-9_-]{20,}', '[токен скрыт]', text)
+    text = re.sub(r'''(?i)["']?\b(?:authorization|proxy-authorization|cookie|set-cookie)["']?\s*[:=].*''', '[заголовок скрыт]', text)
+    text = re.sub(r'''(?i)(["']?(?:password|passwd|token|api[_-]?key|secret)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)''', r'\1[скрыто]', text)
+    text = re.sub(r'(https?://)[^/\s@]+@', r'\1[скрыто]@', text)
+    text = re.sub(r'(https?://[^\s?]+)\?[^\s]+', r'\1?[параметры скрыты]', text)
+    text = ''.join(c for c in text if c in '\n\t' or ord(c) >= 32)
+    return text[:600]
+
+
+def journal_summary(output, group, secrets=()):
+    count, samples = 0, []
+    for line in output.splitlines():
+        entry = json.loads(line)
+        message = str(entry.get('MESSAGE', ''))
+        if not (int(entry.get('PRIORITY', 6)) <= 3 or (group == 'mcore' and any(word in message.lower() for word in ('error:', 'traceback (most recent call last)', 'failed to', 'exception:')))):
+            continue
+        count += 1
+        safe = redact_log(message, secrets)
+        source = redact_log(entry.get('_SYSTEMD_UNIT') or entry.get('SYSLOG_IDENTIFIER') or group, secrets)[:80]
+        timestamp = int(entry.get('__REALTIME_TIMESTAMP', 0))/1_000_000
+        if samples and samples[-1]['text'] == safe and samples[-1]['source'] == source:
+            samples[-1].update(repeats=samples[-1]['repeats']+1, time=timestamp)
+        else:
+            samples.append(dict(text=safe, source=source, time=timestamp, repeats=1))
+    return count, samples[-5:]
 
 
 def save_json(path, value):
@@ -86,6 +118,7 @@ class Collector:
         spec.loader.exec_module(self.top)
         self.monitor = self.top.Monitor(config, self.top.network_interface(), 300)
         self.config = config
+        self.secret_files = [config.get('jackett', {}).get('api_key_file'), '/etc/mcore/telegram-token']
 
     def sample(self):
         snapshot = self.monitor.sample()
@@ -106,16 +139,21 @@ class Collector:
         except (httpx.HTTPError, OSError, ValueError):
             snapshot['api_ok'] = False
         snapshot['journal_errors'] = {}
+        snapshot['journal_samples'] = {}
+        secrets = []
+        for path in self.secret_files:
+            if path:
+                try:
+                    secrets.append(Path(path).read_text().strip())
+                except OSError:
+                    pass
         for key, selection in (('mcore', ['-u', 'mcore', '-u', 'mcore-solver-gate']), ('kernel', ['-k', '-p', 'err'])):
             try:
                 result = subprocess.run(['journalctl', *selection, '--since=-5min', '-n', '100', '-o', 'json', '--no-pager'],
                                         capture_output=True, text=True, timeout=3, check=True)
-                count = 0
-                for line in result.stdout.splitlines():
-                    entry = json.loads(line)
-                    message = str(entry.get('MESSAGE', '')).lower()
-                    count += int(entry.get('PRIORITY', 6)) <= 3 or (key == 'mcore' and any(word in message for word in ('error:', 'traceback (most recent call last)', 'failed to', 'exception:')))
+                count, samples = journal_summary(result.stdout, key, secrets)
                 snapshot['journal_errors'][key] = count
+                snapshot['journal_samples'][key] = samples
             except (OSError, subprocess.SubprocessError, ValueError, TypeError):
                 snapshot['errors'].append('Не удалось прочитать журнал '+key)
         if self.monitor.queues.thread:

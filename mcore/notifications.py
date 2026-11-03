@@ -11,7 +11,8 @@ import tomllib
 
 import httpx
 
-from .health import Alerts, Collector, TrackerChecks, findings, read_json, report, save_json
+from .health import Alerts, Collector, TrackerChecks, findings, read_json, save_json
+from .telegram_views import alert_message, help_report, length, report
 
 log = logging.getLogger(__name__)
 
@@ -55,14 +56,23 @@ class Telegram:
             raise DeliveryError('Telegram transport failure') from None
 
     async def send(self, text):
+        offset = 0
         for part in chunks(text):
-            await self.call('sendMessage', dict(chat_id=self.chat_id, text=part, link_preview_options={'is_disabled': True}))
+            end = offset+length(part)
+            entities = []
+            for entity in getattr(text, 'entities', []):
+                start = max(offset, entity['offset'])
+                stop = min(end, entity['offset']+entity['length'])
+                if start < stop:
+                    entities.append(entity | {'offset': start-offset, 'length': stop-start})
+            payload = dict(chat_id=self.chat_id, text=part, link_preview_options={'is_disabled': True})
+            if entities:
+                payload['entities'] = entities
+            await self.call('sendMessage', payload)
+            offset = end
 
 
-HELP = ('Команды MCore:\n/status — сервер и проблемы\n/top — общая сводка\n'
-        '/queues — очереди и шлюз\n/trackers — проверки Jackett\n'
-        '/torrents — раздачи\n/users — активность пользователей\n/alerts — проблемы\n'
-        'Команды показывают последний снимок; частые запросы не запускают новые проверки трекеров.')
+HELP = help_report()
 
 
 def command_reply(update, chat_id, snapshot):
@@ -77,9 +87,7 @@ def command_reply(update, chat_id, snapshot):
     if command in sections:
         return report(snapshot, sections[command])
     if command == '/alerts':
-        if not snapshot:
-            return 'Первый снимок ещё собирается.'
-        return '\n'.join(snapshot.get('problems', {}).values()) or 'Активных проблем по последнему снимку нет.'
+        return report(snapshot, 'alerts')
     return HELP
 
 
@@ -96,6 +104,8 @@ class Watcher:
             self.trackers.state.setdefault(provider, {})
         self.alerts = Alerts(self.state.setdefault('alerts', {}), reminder=max(300, self.settings.get('reminder_seconds', 21600)))
         self.collector = Collector(config, top_script)
+        if self.collector and options.get('telegram', {}).get('token_file'):
+            self.collector.secret_files.append(options['telegram']['token_file'])
         self.snapshot = {}
 
     def save(self):
@@ -119,7 +129,7 @@ class Watcher:
                 if bot:
                     pending = list(self.alerts.pending(now))
                     if pending:
-                        await bot.send('\n\n'.join(text for _, _, text in pending))
+                        await bot.send(alert_message(pending, snapshot))
                         for key, recovered, _ in pending:
                             self.alerts.delivered(key, recovered, now)
                         self.save()

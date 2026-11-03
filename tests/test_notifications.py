@@ -93,7 +93,7 @@ def test_authorization_ignores_other_chats_bots_and_noncommands():
     assert command_reply(update(12,'/alerts'), 99, snapshot) is None
     assert command_reply(update(99,'/alerts',True), 99, snapshot) is None
     assert command_reply(update(99,'hello'), 99, snapshot) is None
-    assert command_reply(update(99,'/alerts@mybot'), 99, snapshot) == 'down'
+    assert 'down' in command_reply(update(99,'/alerts@mybot'), 99, snapshot)
     assert '/trackers' in command_reply(update(99,'/start'),99,snapshot)
 
 
@@ -184,7 +184,7 @@ def test_command_polling_persists_offset_and_replies_only_to_allowed_chat(tmp_pa
                 await watcher.command_loop(Telegram(client,'123:secret',99))
     asyncio.run(run())
     assert offsets == [0,12]
-    assert len(sent)==1 and sent[0]['chat_id']==99 and sent[0]['text']=='API failed'
+    assert len(sent)==1 and sent[0]['chat_id']==99 and 'API failed' in sent[0]['text']
     assert json.loads((tmp_path/'state.json').read_text())['offset']==12
 
 
@@ -213,3 +213,65 @@ def test_monitor_loop_retries_failed_alert_then_sends_recovery(tmp_path, monkeyp
     assert attempts[0]==attempts[1]
     assert 'устранена' in attempts[2]
     assert not json.loads((tmp_path/'state.json').read_text())['alerts']
+
+
+def test_journal_samples_include_source_time_repeats_and_redact_secrets():
+    from mcore.health import journal_summary, redact_log
+    secret = '123456:ABCdefghijklmnopqrstuvwxyz_123456789'
+    raw = '\n'.join(json.dumps(row) for row in [
+        {'MESSAGE':'all good','PRIORITY':'6'},
+        {'MESSAGE':'Error: GET https://host/path?apikey=hidden password="my password" '+secret,
+         'PRIORITY':'3','_SYSTEMD_UNIT':'mcore.service','__REALTIME_TIMESTAMP':'100000000'},
+        {'MESSAGE':'Error: GET https://host/path?apikey=hidden password="my password" '+secret,
+         'PRIORITY':'3','_SYSTEMD_UNIT':'mcore.service','__REALTIME_TIMESTAMP':'101000000'}])
+    count, samples = journal_summary(raw,'mcore',[secret])
+    assert count==2 and len(samples)==1
+    assert samples[0]['source']=='mcore.service' and samples[0]['time']==101
+    assert samples[0]['repeats']==2
+    assert all(s not in samples[0]['text'] for s in ('hidden','my password',secret))
+    assert 'very-secret' not in redact_log('Cookie: session=very-secret')
+    assert 'very-secret' not in redact_log('Authorization: Bearer very-secret')
+    assert 'very-secret' not in redact_log('https://user:very-secret@host/path')
+
+
+def test_journal_only_keeps_latest_bounded_samples():
+    from mcore.health import journal_summary
+    raw = '\n'.join(json.dumps({'MESSAGE':f'Error: {i} '+'x'*1000,'PRIORITY':3}) for i in range(20))
+    count, samples = journal_summary(raw,'mcore')
+    assert count==20 and len(samples)==5
+    assert samples[0]['text'].startswith('Error: 15')
+    assert all(len(r['text'])<=600 for r in samples)
+
+
+def test_formatted_alerts_show_actual_errors_as_literal_preformatted_text():
+    from mcore.telegram_views import report, alert_message
+    snapshot = {'time':100, 'problems':{'journal:mcore':'Ошибок: 1'},
+                'journal_samples':{'mcore':[{'time':99,'source':'mcore.service','text':'OSError: <disk> & full','repeats':2}]}}
+    for result in (report(snapshot,'alerts'), alert_message([('journal:mcore',False,'⚠️ Ошибок: 1')],snapshot)):
+        assert 'OSError: <disk> & full' in result and 'mcore.service' in result and '×2' in result
+        entity = next(e for e in result.entities if e['type']=='pre')
+        encoded = result.encode('utf-16-le')
+        assert encoded[entity['offset']*2:(entity['offset']+entity['length'])*2].decode('utf-16-le')=='OSError: <disk> & full'
+
+
+def test_rich_entities_remain_valid_across_unicode_message_chunks():
+    from mcore.telegram_views import Message, length
+    message = Message()
+    message.line('🎬 Заголовок', 'bold')
+    message.line('🎥 <raw & text> '*700, 'pre')
+    text = message.done()
+    received = []
+    def respond(request):
+        received.append(json.loads(request.content))
+        return httpx.Response(200,json={'ok':True,'result':{}})
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            await Telegram(client,'123:secret',99).send(text)
+    asyncio.run(run())
+    assert len(received)>1 and ''.join(p['text'] for p in received)==text
+    for part in received:
+        assert 'parse_mode' not in part
+        for entity in part['entities']:
+            assert 0<=entity['offset']<entity['offset']+entity['length']<=length(part['text'])
+            data = part['text'].encode('utf-16-le')
+            assert data[entity['offset']*2:(entity['offset']+entity['length'])*2].decode('utf-16-le')
