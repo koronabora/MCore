@@ -13,6 +13,7 @@ from .metadata import Metadata, clean_description
 from .images import ImageCache
 from .identity import compatible, event_key
 from .relocation import moved
+from . import episodes
 
 log = logging.getLogger(__name__)
 
@@ -277,6 +278,8 @@ class Catalog:
                 db.execute('DELETE FROM title_links WHERE movie=?', (old['movie'],))
             elif prior and old['movie'] != item['movie']:
                 db.execute('INSERT OR IGNORE INTO retired_movie_aliases VALUES (?)', (old['movie'],))
+        if item.get('series') and (not prior or any(item.get(k) != old.get(k) for k in ('movie', 'season', 'release_title'))):
+            episodes.refresh_season_totals(self.store, item['movie'], connection=connection)
 
     async def provider_search(self, provider, query):
         if provider not in self.config['providers']:

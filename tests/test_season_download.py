@@ -42,7 +42,7 @@ def test_duplicate_episode_does_not_fill_a_missing_episode(tmp_path):
     assert episodes.catalog(store,[release],['m'],'u')['complete_seasons']['r']==[]
 
 
-def test_another_release_total_does_not_disable_complete_selected_source(tmp_path):
+def test_smaller_release_claim_cannot_override_season_total(tmp_path):
     store = Store(tmp_path)
     full = dict(id='full', movie='m', series=True, season='1', release_title='S1E1-20 of 20')
     pack = dict(full,id='pack',release_title='S1E1-40 of 40')
@@ -50,10 +50,30 @@ def test_another_release_total_does_not_disable_complete_selected_source(tmp_pat
     episodes.register(store,full,'t',files)
     result = episodes.catalog(store,[full,pack],['m'],'u')
     assert result['season_totals']=={1:40}
-    assert result['complete_seasons']=={'full':[1]}
+    assert result['complete_seasons']=={'full':[]}
     episodes.register(store,pack,'pack-t',files)
     result = episodes.catalog(store,[full,pack],['m'],'u')
-    assert result['complete_seasons']=={'full':[1],'pack':[]}
+    assert result['complete_seasons']=={'full':[],'pack':[]}
+
+
+def test_ten_of_ten_is_incomplete_when_other_manifest_has_twenty(tmp_path):
+    store = Store(tmp_path)
+    half = dict(id='half',movie='m',series=True,season='1',release_title='S1E1-10 of 10')
+    full = dict(half,id='full',release_title='Season 1')
+    with store.connect() as db:
+        for r in (half,full):
+            db.execute('INSERT INTO releases VALUES (?,?,?,?)',(r['id'],'m',json.dumps(r),1))
+    for r,count in ((half,10),(full,20)):
+        episodes.register(store,r,r['id'],[dict(index=n-1,name=f'S01E{n:02}.mkv',size=1) for n in range(1,count+1)])
+    result = episodes.catalog(store,[half,full],['m'],'u')
+    assert result['season_totals']=={1:20}
+    assert result['complete_seasons']=={'half':[],'full':[1]}
+    # Restart / failed refresh / temporarily missing larger source retain evidence.
+    store = Store(tmp_path)
+    episodes.register(store,full,'full',[])
+    assert episodes.catalog(store,[half],['m'],'u')['complete_seasons']=={'half':[]}
+    with store.connect() as db:
+        assert db.execute('SELECT total FROM season_metadata WHERE movie=?',('m',)).fetchone()[0]==20
 
 
 def test_extra_special_does_not_disable_an_otherwise_complete_season(tmp_path):
@@ -61,6 +81,24 @@ def test_extra_special_does_not_disable_an_otherwise_complete_season(tmp_path):
     release = dict(id='r',movie='m',series=True,season='1',release_title='S1E1-2 of 2')
     episodes.register(store,release,'t',[dict(index=n-1,name=f'S01E{n:02}.mkv',size=1) for n in (1,2,3)])
     assert episodes.catalog(store,[release],['m'],'u')['complete_seasons']['r']==[1]
+
+
+def test_external_season_total_overrides_smaller_release_claim(tmp_path):
+    store = Store(tmp_path)
+    release = dict(id='r',movie='m',series=True,season='1',release_title='S1E1-10 of 10')
+    with store.connect() as db:
+        db.execute('INSERT INTO season_metadata VALUES (?,?,?,?)',('m',1,20,'imdb:fixture'))
+    episodes.register(store,release,'t',[dict(index=n-1,name=f'S01E{n:02}.mkv',size=1) for n in range(1,11)])
+    assert episodes.catalog(store,[release],['m'],'u')['complete_seasons']=={'r':[]}
+
+
+def test_totals_can_be_saved_in_catalog_batch_transaction(tmp_path):
+    store = Store(tmp_path)
+    release = dict(id='r',movie='m',series=True,season='1',release_title='S1E1-10 of 20')
+    with store.connect() as db:
+        db.execute('INSERT INTO releases VALUES (?,?,?,?)',('r','m',json.dumps(release),1))
+        episodes.refresh_season_totals(store,'m',connection=db)
+        assert db.execute('SELECT total FROM season_metadata').fetchone()[0]==20
 
 
 def test_multiseason_manifest_does_not_apply_pack_total_to_first_season(tmp_path):

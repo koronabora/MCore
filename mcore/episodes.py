@@ -2,9 +2,11 @@
 import re
 import json
 import hashlib
+from contextlib import nullcontext
+from types import SimpleNamespace
 
 
-SOURCE_CATALOG_VERSION = 2
+SOURCE_CATALOG_VERSION = 3
 
 
 def identify(name, release):
@@ -63,6 +65,7 @@ def register(store, release, torrent, files):
             db.execute('INSERT OR REPLACE INTO episode_files VALUES (?,?,?,?,?,?,?,?)',
                        (release['id'], torrent, file['index'], release['movie'], episode, season, number, file['name']))
         db.execute('INSERT INTO source_versions(release,revision) VALUES (?,1) ON CONFLICT(release) DO UPDATE SET revision=revision+1', (release['id'],))
+    refresh_season_totals(store, release['movie'])
 
 
 def version(store, releases, aliases, uid):
@@ -110,7 +113,9 @@ def catalog(store, releases, aliases, uid):
     with store.connect() as db:
         rows = db.execute(f'SELECT release,file,data FROM source_files WHERE release IN ({placeholders})', tuple(by_release)).fetchall()
         history = db.execute(f'SELECT * FROM episode_history WHERE user=? AND movie IN ({movie_placeholders}) ORDER BY updated', (uid, *aliases)).fetchall()
-        totals = {r['season']: r['total'] for r in db.execute(f'SELECT * FROM season_metadata WHERE movie IN ({movie_placeholders})', aliases)}
+        totals = {}
+        for row in db.execute(f'SELECT * FROM season_metadata WHERE movie IN ({movie_placeholders})', aliases):
+            totals[row['season']] = max(totals.get(row['season'], 0), row['total'])
         jobs = {r['release']: dict(r) for r in db.execute(f'SELECT * FROM source_index_jobs WHERE release IN ({placeholders})', tuple(by_release))}
         external = db.execute(f'SELECT * FROM external_episodes WHERE movie IN ({movie_placeholders})', aliases).fetchall()
     groups, manifests = {}, {}
@@ -144,8 +149,7 @@ def catalog(store, releases, aliases, uid):
         item['last_watched'] = key == latest
         if key in progress:
             item.update({k: progress[key][k] for k in ('position', 'duration', 'completed')})
-    # Tracker releases can use different season/part numbering. A source's own
-    # declared total takes precedence over totals inferred from other releases.
+    # A release's claimed total cannot override a larger season-wide total.
     declared = {}
     for release in releases:
         counts = declared.setdefault(release['id'], {})
@@ -163,12 +167,10 @@ def catalog(store, releases, aliases, uid):
         if (single_season and season.isdigit() and compact and int(compact[1]) == int(season)
                 and 0 < int(compact[2]) <= int(compact[3]) <= 1000):
             counts[int(season)] = int(compact[3])
-            if int(compact[2]) == int(compact[3]):
-                totals[int(season)] = max(totals.get(int(season), 0), int(compact[3]))
+            totals[int(season)] = max(totals.get(int(season), 0), int(compact[3]))
         if single_season and season.isdigit() and match and 0 < int(match[1]) <= int(match[2]) <= 1000:
             counts[int(season)] = max(counts.get(int(season), 0), int(match[2]))
-            if int(match[1]) == int(match[2]):
-                totals[int(season)] = max(totals.get(int(season), 0), int(match[2]))
+            totals[int(season)] = max(totals.get(int(season), 0), int(match[2]))
         # A complete multi-season pack must prove both its declared total and
         # contiguous episode numbering in every declared season. Duplicate cuts
         # of one episode do not count as additional episodes.
@@ -186,11 +188,19 @@ def catalog(store, releases, aliases, uid):
                     and all(f['season'] is not None and f['number'] is not None for f in files)):
                 for n, ns in numbers.items():
                     counts[n] = len(ns)
-                    totals.setdefault(n, len(ns))
+                    totals[n] = max(totals.get(n, 0), len(ns))
+    # Real episode numbers provide a lower bound even when a title says 10/10.
+    # Without any declared/external total, an observed last episode alone does
+    # not prove that an ongoing season has finished.
+    for files in manifests.values():
+        for file in files:
+            season, number = file['season'], file['number']
+            if season in totals and number is not None and 0 < number <= 1000:
+                totals[season] = max(totals[season], number)
     complete = {}
     for rid, files in manifests.items():
         complete[rid] = []
-        for season, count in (totals | declared.get(rid, {})).items():
+        for season, count in totals.items():
             numbers = {f['number'] for f in files if f['season'] == season and f['number'] is not None}
             expected = set(range(1, count+1))
             if count > 0 and numbers >= expected:
@@ -199,3 +209,19 @@ def catalog(store, releases, aliases, uid):
                 complete_seasons=complete, season_totals=totals,
                 indexed_releases=list(manifests), indexing=pending(store, releases),
                 index_errors={rid: j['error'] for rid, j in jobs.items() if j['error']})
+
+
+def refresh_season_totals(store, movie, connection=None):
+    """Persist season-wide evidence in the background, including unopened cards."""
+    if connection is not None:
+        store = SimpleNamespace(connect=lambda: nullcontext(connection))
+    with store.connect() as db:
+        releases = [json.loads(r['data']) for r in db.execute('SELECT data FROM releases WHERE movie=?', (movie,))]
+    if not releases:
+        return
+    totals = catalog(store, releases, [movie], '')['season_totals']
+    with store.connect() as db:
+        for season, total in totals.items():
+            db.execute('''INSERT INTO season_metadata(movie,season,total,origin) VALUES (?,?,?,?)
+                ON CONFLICT(movie,season) DO UPDATE SET total=excluded.total,origin=excluded.origin
+                WHERE excluded.total > season_metadata.total''', (movie, season, total, 'catalog:season-wide-v3'))
