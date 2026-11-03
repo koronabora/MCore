@@ -105,7 +105,7 @@ def catalog(store, releases, aliases, uid):
     placeholders = ','.join('?' for _ in by_release) or 'NULL'
     movie_placeholders = ','.join('?' for _ in aliases) or 'NULL'
     with store.connect() as db:
-        rows = db.execute(f'SELECT release,data FROM source_files WHERE release IN ({placeholders})', tuple(by_release)).fetchall()
+        rows = db.execute(f'SELECT release,file,data FROM source_files WHERE release IN ({placeholders})', tuple(by_release)).fetchall()
         history = db.execute(f'SELECT * FROM episode_history WHERE user=? AND movie IN ({movie_placeholders}) ORDER BY updated', (uid, *aliases)).fetchall()
         totals = {r['season']: r['total'] for r in db.execute(f'SELECT * FROM season_metadata WHERE movie IN ({movie_placeholders})', aliases)}
         jobs = {r['release']: dict(r) for r in db.execute(f'SELECT * FROM source_index_jobs WHERE release IN ({placeholders})', tuple(by_release))}
@@ -121,6 +121,9 @@ def catalog(store, releases, aliases, uid):
         if row['release'] not in by_release:
             continue
         file = json.loads(row['data'])
+        if (file.get('release') != row['release'] or file.get('index') != row['file']
+                or by_release[row['release']].get('torrent_id') and file.get('torrent') != by_release[row['release']]['torrent_id']):
+            continue
         # Reinterpret cached manifests as well as newly indexed torrents.
         identity, season, number = identify(file['name'], by_release[row['release']])
         if identity:

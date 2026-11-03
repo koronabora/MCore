@@ -101,6 +101,8 @@ class Torrents:
                     params.ti = lt.torrent_info(metadata.read_bytes())
                 else:
                     params = lt.parse_magnet_uri(row['magnet'])
+                from .torrent_identity import validate
+                validate(row['id'], params.ti.info_hashes() if params.ti else params.info_hashes)
                 params.save_path = str(self.root / row['id'])
                 params.flags |= lt.torrent_flags.upload_mode
                 self._apply_peer_settings(params)
@@ -142,6 +144,8 @@ class Torrents:
             cached_metadata = self.resume / (key+'.torrent')
             if cached_metadata.exists():
                 params.ti = lt.torrent_info(cached_metadata.read_bytes())
+                from .torrent_identity import validate
+                validate(key, params.ti.info_hashes())
         self._apply_peer_settings(params)
         async with self.lock:
             if key not in self.handles:
@@ -319,15 +323,18 @@ class Torrents:
             while True:
                 for alert in self.session.pop_alerts():
                     if isinstance(alert, lt.read_piece_alert):
-                        key = str(alert.handle.info_hashes().get_best())
-                        future = self.piece_reads.get((key, alert.piece))
-                        if future is not None and not future.done():
-                            if alert.error.value():
-                                future.set_exception(IOError('Torrent disk read failed'))
-                            else:
-                                future.set_result(bytes(alert.buffer))
+                        from .torrent_identity import keys
+                        for key in keys(alert.handle.info_hashes()):
+                            future = self.piece_reads.get((key, alert.piece))
+                            if future is not None and not future.done():
+                                if alert.error.value():
+                                    future.set_exception(IOError('Torrent disk read failed'))
+                                else:
+                                    future.set_result(bytes(alert.buffer))
                     elif isinstance(alert, lt.save_resume_data_alert):
-                        key = str(alert.params.info_hashes.get_best())
+                        key = next((key for key, handle in self.handles.items() if handle == alert.handle), None)
+                        if key is None:
+                            continue
                         target = self.resume / (key+'.resume')
                         temp = target.with_suffix('.tmp')
                         temp.write_bytes(lt.write_resume_data_buf(alert.params))

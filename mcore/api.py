@@ -172,7 +172,7 @@ async def movie_sources(mid: str, since: str = '', uid=Depends(user)):
     else:
         result['releases'] = [app.state.catalog.source_public(r) for r in releases]
         snapshot = catalog.movie_snapshot(mid, releases)
-        result.update({k: snapshot[k] for k in ('title', 'year', 'director', 'description', 'series')})
+        result.update({k: snapshot[k] for k in ('title', 'year', 'director', 'description', 'series', 'animated', 'catalog_identity_version')})
     result['sources_version'] = version
     return result
 

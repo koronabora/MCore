@@ -11,6 +11,7 @@ from rapidfuzz.fuzz import WRatio
 from .jackett import Jackett
 from .metadata import Metadata, clean_description
 from .images import ImageCache
+from .identity import compatible
 
 log = logging.getLogger(__name__)
 
@@ -56,7 +57,8 @@ def normalize(provider, row):
         clean = bilingual[0].strip(' -./')
         aliases = bilingual
     # Preserve alternate-language titles for exact search, without treating every query as exact.
-    before_year = re.split(r'[\[(]|\b(?:19|20)\d{2}\b', title_part)[0]
+    before_year = re.split(r'\[|\b(?:19|20)\d{2}\b', title_part)[0]
+    before_year = re.sub(r'\([^)]*(?:\)|$)', '', before_year)
     for part in before_year.split('/')[:8]:
         alias = re.split(r'[\[(]', part)[0].strip(' -./')
         if alias and alias not in aliases:
@@ -201,13 +203,15 @@ class Catalog:
             for alias in aliases if year or kind == 'series' else set():
                 candidates.update(r['movie'] for r in db.execute('SELECT movie FROM title_links WHERE alias=? AND kind=? AND year=?', (alias, kind, year)))
             groups = {mid: [json.loads(r['data']) for r in db.execute('SELECT data FROM releases WHERE movie=?', (mid,))] for mid in candidates}
-            groups = {mid: rows for mid, rows in groups.items() if rows}
+            groups = {mid: rows for mid, rows in groups.items() if rows and all(compatible(item, r) for r in rows)}
             identifiers = {k: {v} for k, v in ids.items()}
             for rows in groups.values():
                 for other in rows:
                     for k, v in other.get('external_ids', {}).items():
                         identifiers.setdefault(k, set()).add(v)
             conflict = any(len(values) > 1 for values in identifiers.values())
+            representatives = [rows[0] for rows in groups.values()]
+            conflict |= any(not compatible(a, b) for n, a in enumerate(representatives) for b in representatives[n+1:])
             if groups and not conflict:
                 target = before if before in groups else sorted(groups)[0]
                 item['movie'] = target
@@ -223,8 +227,14 @@ class Catalog:
                     item['movie_aliases'] = list(dict.fromkeys(item.get('movie_aliases', [])+[previous]))
             elif not candidates and strong:
                 item['movie'] = hashlib.sha256((kind+':'+sorted(strong)[0]).encode()).hexdigest()[:24]
+            occupied = [json.loads(r['data']) for r in db.execute('SELECT data FROM releases WHERE movie=? AND id<>?', (item['movie'], item['id']))]
+            if any(not compatible(item, other) for other in occupied):
+                item['movie'] = hashlib.sha256(('isolated:'+item['id']).encode()).hexdigest()[:24]
             if before != item['movie']:
                 item['movie_aliases'] = list(dict.fromkeys(item.get('movie_aliases', [])+[before]))
+            item['movie_aliases'] = [alias for alias in item.get('movie_aliases', [])
+                                     if alias == item['movie'] or all(compatible(item, json.loads(r['data']))
+                                         for r in db.execute('SELECT data FROM releases WHERE movie=? AND id<>?', (alias,item['id'])))]
             item['description'] = clean_description(item.get('description', ''))
             db.execute('INSERT OR REPLACE INTO releases VALUES (?,?,?,?)',
                        (item['id'], item['movie'], json.dumps(item, ensure_ascii=False), time.time()))
@@ -385,7 +395,7 @@ class Catalog:
                 return current
             aliases = [json.loads(row['data']) for row in db.execute("SELECT data FROM releases WHERE EXISTS (SELECT 1 FROM json_each(releases.data, '$.movie_aliases') WHERE value=?)", (mid,))]
             identities = {i['movie'] for i in aliases if self.enabled(i)}
-            if not identities:
+            if len(identities) != 1:
                 return []
             rows = db.execute('SELECT data FROM releases WHERE movie IN (' + ','.join('?' for _ in identities) + ')', tuple(identities))
             return [i for row in rows if self.enabled(i := json.loads(row['data']))]
@@ -451,7 +461,7 @@ class Catalog:
         if not items:
             return None
         best = max(items, key=lambda i: len(i.get('description', '')))
-        return {'id': mid, 'series': any(i.get('series') for i in items), 'animated': any(self.animated(i) for i in items), **{k: best[k] for k in ('title', 'year', 'director', 'description')},
+        return {'id': mid, 'catalog_identity_version': 2, 'series': any(i.get('series') for i in items), 'animated': any(self.animated(i) for i in items), **{k: best[k] for k in ('title', 'year', 'director', 'description')},
                 'releases': [self.source_public(i) for i in items],
                 'aliases': list({mid, *(a for i in items for a in i.get('movie_aliases', []) if a), *(i['movie'] for i in items)})}
 
