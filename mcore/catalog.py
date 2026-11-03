@@ -11,7 +11,8 @@ from rapidfuzz.fuzz import WRatio
 from .jackett import Jackett
 from .metadata import Metadata, clean_description
 from .images import ImageCache
-from .identity import compatible
+from .identity import compatible, event_key
+from .relocation import moved
 
 log = logging.getLogger(__name__)
 
@@ -71,6 +72,11 @@ def normalize(provider, row):
     cycle = bool(re.search(r'(?i)цикл фильмов|сборник фильмов|фильмы\s*[: ]*\d+\s*[-–]\s*\d+', title))
     series = cycle or bool(season) or bool(row.get('series')) or bool(re.search(r'(?i)\[TV\]|\bсериал\b|\b\d+\s+сери[яий]', title))
     anime = bool(re.search(r'(?i)\[TV\]|\bаниме\b|сёнэн', title))
+    event = event_key(title)
+    if event:
+        canonical = event
+        clean = title.split('[')[0].strip(' -/')
+        aliases = [clean]
     # Unknown year is deliberately not merged across sources.
     identity = canonical + ':' + ('anime-series' if series and anime else 'series' if series else year[0] if year else provider + ':' + rid)
     resolution = re.search(r'\b(2160|1080|720|576|480)[piр]?\b', title, re.I)
@@ -181,7 +187,7 @@ class Catalog:
                     item['movie'] = old['movie']
                 item['movie_aliases'] = list(dict.fromkeys(old.get('movie_aliases', []) + [old['movie']]))
                 item['search_queries'] = list(dict.fromkeys(item.get('search_queries', []) + old.get('search_queries', [])))[:16]
-                for field in ('director', 'description', 'poster', 'magnet', 'audio', 'screenshots'):
+                for field in ('director', 'description', 'poster', 'magnet', 'audio', 'screenshots', 'size'):
                     item[field] = item.get(field) or old.get(field, '')
                 if item.get('availability_checked_at', 0) < old.get('availability_checked_at', 0):
                     for field in ('seeds', 'peers', 'availability_checked_at'):
@@ -192,6 +198,11 @@ class Catalog:
                 if item.get('dimensions') and ('не указано' in item['resolution'].lower() or item['resolution'] == 'N\\A'):
                     item['resolution'] = item['dimensions']
             before = item['movie']
+            if prior and old.get('identity_version', 0) >= 3 and compatible(item, old):
+                current = [json.loads(r['data']) for r in db.execute('SELECT data FROM releases WHERE movie=? AND id<>?', (old['movie'],item['id']))]
+                if all(compatible(item, other) for other in current):
+                    item['movie'] = old['movie']
+                    before = item['movie']
             kind = 'anime' if re.search(r'(?i)\[TV\]|\bаниме\b|сёнэн', item['release_title']) else 'series' if item.get('series') else 'film'
             year = item.get('year', '') if kind == 'film' else ''
             aliases = {title_key(a) for a in item.get('title_aliases', [])+[item['title']] if a}
@@ -202,6 +213,8 @@ class Catalog:
                 candidates.update(r['movie'] for r in db.execute('SELECT movie FROM title_links WHERE alias=? AND kind=? AND year=?', (alias, kind, '')))
             for alias in aliases if year or kind == 'series' else set():
                 candidates.update(r['movie'] for r in db.execute('SELECT movie FROM title_links WHERE alias=? AND kind=? AND year=?', (alias, kind, year)))
+            if prior and old.get('identity_version', 0) >= 3 and item['movie'] == old['movie']:
+                candidates = {old['movie']}
             groups = {mid: [json.loads(r['data']) for r in db.execute('SELECT data FROM releases WHERE movie=?', (mid,))] for mid in candidates}
             groups = {mid: rows for mid, rows in groups.items() if rows and all(compatible(item, r) for r in rows)}
             identifiers = {k: {v} for k, v in ids.items()}
@@ -210,8 +223,11 @@ class Catalog:
                     for k, v in other.get('external_ids', {}).items():
                         identifiers.setdefault(k, set()).add(v)
             conflict = any(len(values) > 1 for values in identifiers.values())
-            representatives = [rows[0] for rows in groups.values()]
-            conflict |= any(not compatible(a, b) for n, a in enumerate(representatives) for b in representatives[n+1:])
+            # Compatibility is not transitive: one bilingual/ID-rich release
+            # cannot bridge incompatible members hidden behind representatives.
+            group_rows = list(groups.values())
+            conflict |= any(not compatible(a, b) for n, rows in enumerate(group_rows)
+                            for others in group_rows[n+1:] for a in rows for b in others)
             if groups and not conflict:
                 target = before if before in groups else sorted(groups)[0]
                 item['movie'] = target
@@ -222,6 +238,7 @@ class Catalog:
                         other['movie'] = target
                         other['movie_aliases'] = list(dict.fromkeys(other.get('movie_aliases', [])+[previous]))
                         db.execute('UPDATE releases SET movie=?,data=? WHERE id=?', (target,json.dumps(other,ensure_ascii=False),other['id']))
+                        moved(db, other['id'], previous, target)
                     db.execute('INSERT OR IGNORE INTO title_links SELECT alias,kind,year,? FROM title_links WHERE movie=?', (target,previous))
                     db.execute('DELETE FROM title_links WHERE movie=?', (previous,))
                     item['movie_aliases'] = list(dict.fromkeys(item.get('movie_aliases', [])+[previous]))
@@ -233,11 +250,15 @@ class Catalog:
             if before != item['movie']:
                 item['movie_aliases'] = list(dict.fromkeys(item.get('movie_aliases', [])+[before]))
             item['movie_aliases'] = [alias for alias in item.get('movie_aliases', [])
-                                     if alias == item['movie'] or all(compatible(item, json.loads(r['data']))
-                                         for r in db.execute('SELECT data FROM releases WHERE movie=? AND id<>?', (alias,item['id'])))]
+                                     if not db.execute('SELECT 1 FROM retired_movie_aliases WHERE alias=?', (alias,)).fetchone()
+                                     and (alias == item['movie'] or all(compatible(item, json.loads(r['data']))
+                                         for r in db.execute('SELECT data FROM releases WHERE movie=? AND id<>?', (alias,item['id']))))]
+            item['identity_version'] = 3
             item['description'] = clean_description(item.get('description', ''))
             db.execute('INSERT OR REPLACE INTO releases VALUES (?,?,?,?)',
                        (item['id'], item['movie'], json.dumps(item, ensure_ascii=False), time.time()))
+            if prior and old['movie'] != item['movie']:
+                moved(db, item['id'], old['movie'], item['movie'])
             self.images.enqueue(item, db)
             if not prior or self.search_terms(old) != self.search_terms(item):
                 db.execute('DELETE FROM release_search WHERE rowid=(SELECT row_id FROM release_search_keys WHERE release=?)', (item['id'],))
@@ -254,6 +275,8 @@ class Catalog:
                 db.execute('INSERT OR IGNORE INTO title_links VALUES (?,?,?,?)', (alias, kind, '', item['movie']))
             if prior and old['movie'] != item['movie'] and not db.execute('SELECT 1 FROM releases WHERE movie=? LIMIT 1', (old['movie'],)).fetchone():
                 db.execute('DELETE FROM title_links WHERE movie=?', (old['movie'],))
+            elif prior and old['movie'] != item['movie']:
+                db.execute('INSERT OR IGNORE INTO retired_movie_aliases VALUES (?)', (old['movie'],))
 
     async def provider_search(self, provider, query):
         if provider not in self.config['providers']:
@@ -389,16 +412,23 @@ class Catalog:
 
     def movie_releases(self, mid):
         with self.store.connect() as db:
+            retired = {r[0] for r in db.execute('SELECT alias FROM retired_movie_aliases')}
+            def safe(items):
+                for item in items:
+                    item['movie_aliases'] = [a for a in item.get('movie_aliases',[]) if a not in retired]
+                return items
             items = [json.loads(row['data']) for row in db.execute('SELECT data FROM releases WHERE movie=?', (mid,))]
             current = [i for i in items if self.enabled(i)]
             if current:
-                return current
+                return safe(current)
+            if db.execute('SELECT 1 FROM retired_movie_aliases WHERE alias=?', (mid,)).fetchone():
+                return []
             aliases = [json.loads(row['data']) for row in db.execute("SELECT data FROM releases WHERE EXISTS (SELECT 1 FROM json_each(releases.data, '$.movie_aliases') WHERE value=?)", (mid,))]
             identities = {i['movie'] for i in aliases if self.enabled(i)}
             if len(identities) != 1:
                 return []
             rows = db.execute('SELECT data FROM releases WHERE movie IN (' + ','.join('?' for _ in identities) + ')', tuple(identities))
-            return [i for row in rows if self.enabled(i := json.loads(row['data']))]
+            return safe([i for row in rows if self.enabled(i := json.loads(row['data']))])
 
     async def detail(self, rid):
         item = self.release(rid)
@@ -461,9 +491,11 @@ class Catalog:
         if not items:
             return None
         best = max(items, key=lambda i: len(i.get('description', '')))
-        return {'id': mid, 'catalog_identity_version': 2, 'series': any(i.get('series') for i in items), 'animated': any(self.animated(i) for i in items), **{k: best[k] for k in ('title', 'year', 'director', 'description')},
+        with self.store.connect() as db:
+            retired = {r[0] for r in db.execute('SELECT alias FROM retired_movie_aliases')}
+        return {'id': mid, 'catalog_identity_version': 3, 'series': any(i.get('series') for i in items), 'animated': any(self.animated(i) for i in items), **{k: best[k] for k in ('title', 'year', 'director', 'description')},
                 'releases': [self.source_public(i) for i in items],
-                'aliases': list({mid, *(a for i in items for a in i.get('movie_aliases', []) if a), *(i['movie'] for i in items)})}
+                'aliases': list({mid, *(a for i in items for a in i.get('movie_aliases', []) if a and a not in retired), *(i['movie'] for i in items)})}
 
     async def refresh_movie(self, mid):
         items = self.movie_releases(mid)
