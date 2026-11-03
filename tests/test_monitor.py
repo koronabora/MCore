@@ -99,3 +99,26 @@ def test_missing_telemetry_does_not_break_monitor(tmp_path):
     assert not data['available'] and data['message']
     path.write_text('{incomplete')
     assert not monitor.torrent_activity(path, 42, time.time())['available']
+
+
+def test_tables_fit_terminal_and_show_size_without_terminal_codes():
+    data = dict(available=True, stale=False, updated=100, message='', rows=[
+        dict(name='Long title '*30+'\x1b[2J', size=4*1024**3, percent=50,
+             state='Скачивание', download_rate=1024, upload_rate=2048, uploaded=0)])
+    for width in (80, 120, 160):
+        rows = list(monitor.torrent_lines(dict(time=101, torrents=data), width=width))
+        table = [line for line in rows if line.startswith(('|', '+'))]
+        assert table and all(len(line) == width for line in table)
+        assert '4.0 GiB' in '\n'.join(table)
+        assert '\x1b' not in '\n'.join(rows)
+    users = dict(time=101, users=[dict(login='Тест', sessions=2, event=dict(kind='search', query='Film '*60, updated=100))])
+    table = [line for line in monitor.user_lines(users, width=80) if line.startswith(('|', '+'))]
+    assert all(len(line) == 80 for line in table)
+
+
+def test_meter_and_error_colors_have_plain_text_fallback():
+    assert monitor.meter(50, 8) == '[####....]'
+    assert monitor.meter(None, 4) == '[????]'
+    assert monitor.line_style('CPU '+monitor.meter(95)) == 4
+    assert monitor.line_style('Снимок устарел') == 4
+    assert monitor.line_style('CPU '+monitor.meter(20)) == 2

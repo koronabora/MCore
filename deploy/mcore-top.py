@@ -287,47 +287,84 @@ def percent(value):
     return '—' if value is None else f'{value:.1f}%'
 
 
-def lines(snapshot, offset=0, include_torrents=True):
-    s, r, svc = snapshot['system'], snapshot['rates'], snapshot['service']
-    now = snapshot['time']
-    yield 'MCORE TOP   '+datetime.datetime.fromtimestamp(now).strftime('%Y-%m-%d %H:%M:%S')
-    yield f"MCore: {svc.get('ActiveState', '?')}/{svc.get('SubState', '?')}  PID {s['pid']}  CPU {percent(r['process_cpu'])} (100%=1 ядро)  RSS {size(s['rss'])}"
-    conn = snapshot['connections']
-    yield f"API: {'слушает' if conn['listening'] else 'НЕ слушает'}  TCP-соединений: {conn['established']}  Аптайм ОС: {duration(s['uptime'])}"
-    yield f"CPU ОС {percent(r['cpu'])}  Load {' / '.join(f'{v:.2f}' for v in s['load'])}  RAM {size(s['memory_total']-s['memory_available'])}/{size(s['memory_total'])}  Swap {size(s['swap_total']-s['swap_free'])}/{size(s['swap_total'])}"
-    yield f"Сеть ОС [{snapshot['interface']}]: ↓ {size(r['rx'])}/с  ↑ {size(r['tx'])}/с  Диск MCore: чтение {size(r['process_read'])}/с  запись {size(r['process_write'])}/с"
-    yield ''
-    yield 'ДИСКИ (строки одного раздела не суммировать)'
-    for volume in snapshot['volumes']:
-        yield f"{volume['path']}: занято {size(volume['used'])}/{size(volume['total'])} ({100*volume['used']/volume['total']:.1f}%)  свободно {size(volume['free'])}"
-    disk = snapshot['disk']
-    yield f"Каталоги, физически: видео {size(disk['bytes'].get('cache'))}  данные {size(disk['bytes'].get('state'))}  бэкапы {size(disk['bytes'].get('backups'))}"
-    yield f"Лимит видеокеша: {size(snapshot['cache_limit'])} (логический)  Подсчёт: {'в работе' if disk['running'] else age(disk['updated'], now)}"
-    yield ''
-    yield f"ПОЛЬЗОВАТЕЛИ: {len(snapshot['users'])}  (↑/↓ — прокрутка)"
-    yield 'События — отметки приложения, не точный онлайн. Ключи = сохранённые входы.'
+def meter(value, width=14):
+    if value is None:
+        return '['+'?'*width+']'
+    filled = round(max(0, min(100, value))*width/100)
+    return '['+'#'*filled+'.'*(width-filled)+']'
+
+
+def cell(value, width):
+    text, used = '', 0
+    for char in clean(value):
+        n = 0 if unicodedata.combining(char) else 2 if unicodedata.east_asian_width(char) in ('W', 'F') else 1
+        if used+n > width:
+            break
+        text += char
+        used += n
+    return text+' '*(width-used)
+
+
+def table(headers, rows, widths):
+    edge = '+'+'+'.join('-'*(w+2) for w in widths)+'+'
+    yield edge
+    yield '| '+' | '.join(cell(h, w) for h, w in zip(headers, widths))+' |'
+    yield edge
+    for row in rows:
+        yield '| '+' | '.join(cell(v, w) for v, w in zip(row, widths))+' |'
+    yield edge
+
+
+def user_lines(snapshot, offset=0, width=140):
+    yield f"ПОЛЬЗОВАТЕЛИ: {len(snapshot['users'])}"
+    yield 'События приложения, не точный онлайн. Ключи = сохранённые входы.'
+    widths = [16, 5, 12, max(12, width-46)]
+    rows = []
     for user in snapshot['users'][offset:]:
-        event = user['event']
-        kind = event.get('kind')
+        event = user['event']; kind = event.get('kind')
         if kind == 'view':
-            detail = f"Просмотр: {event.get('title', '?')} {event.get('episode', '')}  позиция {duration(event['position']/1000)}"
+            detail = f"Просмотр: {event.get('title', '?')} {event.get('episode', '')} @ {duration(event['position']/1000)}"
         elif kind == 'search':
             detail = 'Поиск: '+event['query']
         elif kind == 'pair':
             detail = 'Подключено устройство'
         else:
             detail = 'Нет сохранённой активности'
-        yield clean(f"{user['login']}  | ключей {user['sessions']} | {age(event.get('updated'), now)} | {detail}")
+        rows.append((user['login'], user['sessions'], age(event.get('updated'), snapshot['time']), detail))
+    yield from table(('Пользователь', 'Ключи', 'Активность', 'Последнее действие'), rows, widths)
+
+
+def lines(snapshot, offset=0, include_torrents=True, width=140):
+    s, r, svc = snapshot['system'], snapshot['rates'], snapshot['service']
+    now = snapshot['time']
+    yield 'MCORE TOP   '+datetime.datetime.fromtimestamp(now).strftime('%Y-%m-%d %H:%M:%S')
+    yield f"MCore: {svc.get('ActiveState', '?')}/{svc.get('SubState', '?')}  PID {s['pid']}  CPU {percent(r['process_cpu'])} (100%=1 ядро)  RSS {size(s['rss'])}"
+    conn = snapshot['connections']
+    yield f"API: {'слушает' if conn['listening'] else 'НЕ слушает'}  TCP-соединений: {conn['established']}  Аптайм ОС: {duration(s['uptime'])}"
+    yield f"CPU {meter(r['cpu'])} {percent(r['cpu'])}  Load {' / '.join(f'{v:.2f}' for v in s['load'])}"
+    ram = 100*(s['memory_total']-s['memory_available'])/max(1, s['memory_total'])
+    yield f"RAM {meter(ram)} {percent(ram)}  {size(s['memory_total']-s['memory_available'])}/{size(s['memory_total'])}  Swap {size(s['swap_total']-s['swap_free'])}/{size(s['swap_total'])}"
+    yield f"Сеть ОС [{snapshot['interface']}]: ↓ {size(r['rx'])}/с  ↑ {size(r['tx'])}/с  Диск MCore: чтение {size(r['process_read'])}/с  запись {size(r['process_write'])}/с"
+    yield ''
+    yield 'ДИСКИ (строки одного раздела не суммировать)'
+    for volume in snapshot['volumes']:
+        usage = 100*volume['used']/volume['total']
+        yield f"{meter(usage)} {usage:.1f}% {volume['path']}: {size(volume['used'])}/{size(volume['total'])}  свободно {size(volume['free'])}"
+    disk = snapshot['disk']
+    yield f"Каталоги, физически: видео {size(disk['bytes'].get('cache'))}  данные {size(disk['bytes'].get('state'))}  бэкапы {size(disk['bytes'].get('backups'))}"
+    yield f"Лимит видеокеша: {size(snapshot['cache_limit'])} (логический)  Подсчёт: {'в работе' if disk['running'] else age(disk['updated'], now)}"
+    yield ''
+    yield from user_lines(snapshot, offset, width)
     if disk['error']:
         yield 'Диск: '+disk['error']
     for error in snapshot['errors']:
         yield 'Ошибка: '+error
     if include_torrents:
         yield ''
-        yield from torrent_lines(snapshot)
+        yield from torrent_lines(snapshot, width=width)
 
 
-def torrent_lines(snapshot, offset=0, include_metadata=False):
+def torrent_lines(snapshot, offset=0, include_metadata=False, width=140):
     data = snapshot['torrents']
     all_rows = data['rows']
     rows = [row for row in all_rows if include_metadata or not row.get('metadata_only')]
@@ -343,24 +380,63 @@ def torrent_lines(snapshot, offset=0, include_metadata=False):
     if not data['stale']:
         yield f"Всего: ↓ {size(sum(r.get('download_rate') or 0 for r in all_rows))}/с  ↑ {size(sum(r.get('upload_rate') or 0 for r in all_rows))}/с"
     yield ''
-    yield f"{'Скачано':>8} {'Отдано GB':>10} {'↓ /с':>14} {'↑ /с':>14}  {'Статус':<25}  Название"
+    compact = width < 120
+    widths = [max(12, width-(50 if compact else 90)), 9, 7 if compact else 18, 9, 9]
+    headers = ['Название', 'Размер', 'Готово', 'DL /с', 'UL /с']
+    if not compact:
+        widths += [10, 13]; headers += ['Отдано GB', 'Статус']
+    output = []
     for row in rows[offset:]:
         uploaded = '—' if row.get('uploaded') is None else f"{row['uploaded']/1_000_000_000:.3f}"
         down = None if data['stale'] else row.get('download_rate')
         up = None if data['stale'] else row.get('upload_rate')
         name = clean(row.get('name', row.get('id', '?')))
         error = clean(row.get('error', ''))
-        yield f"{percent(row.get('percent')):>8} {uploaded:>10} {size(down):>14} {size(up):>14}  {clean(row.get('state', '?')):<25}  {name}"+(' | '+error if error else '')
+        progress = percent(row.get('percent')) if compact else meter(row.get('percent'), 8)+' '+percent(row.get('percent'))
+        values = [name, size(row.get('size') or None), progress, size(down), size(up)]
+        if not compact:
+            values += [uploaded, 'ОШИБКА' if error else row.get('state', '?')]
+        elif error:
+            values[0] = '! '+name
+        output.append(values)
+    yield from table(headers, output, widths)
+    if compact:
+        yield 'При ширине >=120 колонок: шкала, отдано GB и статус.'
     if not rows:
         yield 'Раздач с видеоданными пока нет.' if not include_metadata else 'Раздач пока нет.'
 
 
-def interactive(screen, monitor, interval, view='server'):
+def line_style(text):
+    if any(word in text.lower() for word in ('ошибка', 'недоступ', 'не слушает', 'устарел', 'failed')):
+        return 4
+    if text.startswith(('+', '| Название', '| Пользователь', 'MCORE', 'ПОЛЬЗОВАТЕЛИ', 'ДИСКИ')):
+        return 1
+    if text.startswith('|'):
+        return 2 if '100.0%' in text or 'Раздача' in text else 1
+    if '[' in text and ']' in text and ('#' in text or '.' in text):
+        bar = text.split('[', 1)[1].split(']', 1)[0]
+        ratio = bar.count('#')/max(1, len(bar))
+        return 4 if ratio >= .9 else 3 if ratio >= .7 else 2
+    if 'Раздача' in text or 'Скачано' in text or 'active/running' in text:
+        return 2
+    return 0
+
+
+def interactive(screen, monitor, interval, view='server', color=True):
     try:
         curses.curs_set(0)
     except curses.error:
         pass
     screen.timeout(200)
+    color = color and curses.has_colors()
+    if color:
+        curses.start_color()
+        try:
+            curses.use_default_colors(); background = -1
+        except curses.error:
+            background = curses.COLOR_BLACK
+        for index, foreground in enumerate((curses.COLOR_CYAN, curses.COLOR_GREEN, curses.COLOR_YELLOW, curses.COLOR_RED), 1):
+            curses.init_pair(index, foreground, background)
     offset, paused, due, snapshot = 0, False, 0, None
     include_metadata = False
     while True:
@@ -370,13 +446,16 @@ def interactive(screen, monitor, interval, view='server'):
         if snapshot:
             screen.erase()
             height, width = screen.getmaxyx()
-            content = list(torrent_lines(snapshot, offset, include_metadata) if view == 'torrents' else lines(snapshot, offset, include_torrents=False))
+            content = list(torrent_lines(snapshot, offset, include_metadata, width-1) if view == 'torrents' else user_lines(snapshot, offset, width-1) if view == 'users' else lines(snapshot, offset, include_torrents=False, width=width-1))
             for row, text in enumerate(content[:max(0, height-1)]):
                 try:
-                    screen.addnstr(row, 0, clean(text), max(0, width-1), curses.A_BOLD if row == 0 else 0)
+                    attr = curses.color_pair(line_style(text)) if color else 0
+                    if row == 0 or text.startswith('| Название') or text.startswith('| Пользователь'):
+                        attr |= curses.A_BOLD
+                    screen.addnstr(row, 0, clean(text), max(0, width-1), attr)
                 except curses.error:
                     pass
-            footer = ('ПАУЗА  ' if paused else '')+'1: сервер  2: раздачи  q: выход  пробел: пауза  r: обновить  ↑/↓: строки  m: индекс'
+            footer = ('ПАУЗА  ' if paused else '')+'1 сервер  2 раздачи  3 пользователи  Tab панель  q выход  Space пауза  r обновить  ↑/↓ строки  m индекс'
             try:
                 screen.addnstr(height-1, 0, footer, max(0, width-1), curses.A_REVERSE)
             except curses.error:
@@ -387,8 +466,9 @@ def interactive(screen, monitor, interval, view='server'):
             return
         if key == ord(' '):
             paused = not paused
-        elif key in (ord('1'), ord('2'), 9):
-            view = ('torrents' if view == 'server' else 'server') if key == 9 else ('server' if key == ord('1') else 'torrents')
+        elif key in (ord('1'), ord('2'), ord('3'), 9):
+            views = ('server', 'torrents', 'users')
+            view = views[(views.index(view)+1)%3] if key == 9 else views[key-ord('1')]
             offset = 0
         elif key in (ord('m'), ord('M')):
             include_metadata, offset = not include_metadata, 0
@@ -407,7 +487,8 @@ def main():
     parser.add_argument('--interval', type=float, default=2, help='обновление экрана, секунды (минимум 1)')
     parser.add_argument('--disk-interval', type=float, default=60, help='подсчёт каталогов, секунды (минимум 60)')
     parser.add_argument('--interface', help='сетевой интерфейс; по умолчанию основной маршрут')
-    parser.add_argument('--view', choices=('server', 'torrents'), default='server', help='начальная панель')
+    parser.add_argument('--view', choices=('server', 'torrents', 'users'), default='server', help='начальная панель')
+    parser.add_argument('--no-color', action='store_true', help='отключить цвет в интерактивной панели')
     parser.add_argument('--once', action='store_true', help='один текстовый снимок')
     parser.add_argument('--json', action='store_true', help='один снимок JSON')
     args = parser.parse_args()
@@ -425,9 +506,9 @@ def main():
                 if monitor.disk.thread:
                     monitor.disk.thread.join(timeout=21)
                 snapshot['disk'] = monitor.disk.snapshot()
-                print(json.dumps(snapshot, ensure_ascii=False, indent=2) if args.json else '\n'.join(torrent_lines(snapshot) if args.view == 'torrents' else lines(snapshot)))
+                print(json.dumps(snapshot, ensure_ascii=False, indent=2) if args.json else '\n'.join(torrent_lines(snapshot) if args.view == 'torrents' else user_lines(snapshot) if args.view == 'users' else lines(snapshot)))
             else:
-                curses.wrapper(interactive, monitor, args.interval, args.view)
+                curses.wrapper(interactive, monitor, args.interval, args.view, not args.no_color and 'NO_COLOR' not in os.environ)
         finally:
             monitor.disk.close()
     except KeyboardInterrupt:
