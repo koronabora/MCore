@@ -15,8 +15,14 @@ class SourceIndex:
         self.requested = {rid: value for rid, value in self.requested.items() if value[0] > now-300}
         with self.store.connect() as db:
             for release in releases:
+                previous = self.requested.get(release['id'], (0, 0))[0]
                 self.requested[release['id']] = (now, release.get('seeds', 0) or 0)
                 db.execute('INSERT OR IGNORE INTO source_index_jobs(release,due) VALUES (?,?)', (release['id'], now))
+                if previous <= now-300:
+                    row = db.execute('SELECT * FROM source_index_jobs WHERE release=?', (release['id'],)).fetchone()
+                    delay = min(86400, 300*2**min(max(0, row['attempts']-1), 9))
+                    if not row['completed'] and row['attempts'] and row['due']-delay <= now-300:
+                        db.execute('UPDATE source_index_jobs SET due=min(due,?) WHERE release=?', (now, release['id']))
 
     async def run(self):
         active = {}
@@ -34,7 +40,9 @@ class SourceIndex:
                     requested, seeds = self.requested.get(row['release'], (0, 0))
                     return (requested <= now-300, -seeds if requested > now-300 else 0, row['due'])
                 for row in sorted(rows, key=priority):
-                    if len(active) >= self.concurrency:
+                    foreground = self.requested.get(row['release'], (0, 0))[0] > now-300
+                    slots = self.concurrency if foreground else max(1, self.concurrency-1)
+                    if len(active) >= slots:
                         break
                     if row['release'] not in active:
                         active[row['release']] = asyncio.create_task(self.index(dict(row)))

@@ -45,6 +45,8 @@ def identify(name, release):
 
 
 def register(store, release, torrent, files):
+    if not files:
+        return  # A failed/incomplete metadata refresh must not erase a manifest.
     with store.connect() as db:
         db.execute('DELETE FROM source_files WHERE release=?', (release['id'],))
         db.execute('DELETE FROM episode_files WHERE release=?', (release['id'],))
@@ -69,7 +71,7 @@ def version(store, releases, aliases, uid):
         history = [tuple(r) for r in db.execute(f'SELECT movie,episode,updated FROM episode_history WHERE user=? AND movie IN ({movies}) ORDER BY movie,episode', (uid,*aliases))]
         totals = [tuple(r) for r in db.execute(f'SELECT * FROM season_metadata WHERE movie IN ({movies}) ORDER BY movie,season', aliases)]
         external = [tuple(r) for r in db.execute(f'SELECT * FROM external_episodes WHERE movie IN ({movies}) ORDER BY movie,episode', aliases)]
-    stable = [{k:v for k,v in r.items() if k not in ('seeds','peers','checked_at','metadata_at','screenshots_at','search_queries')} for r in sorted(releases,key=lambda r:r['id'])]
+    stable = [{k:v for k,v in r.items() if k not in ('seeds','peers','availability_checked_at','checked_at','metadata_at','screenshots_at','search_queries')} for r in sorted(releases,key=lambda r:r['id'])]
     return hashlib.sha256(json.dumps([stable,revisions,history,totals,external],sort_keys=True,ensure_ascii=False).encode()).hexdigest()
 
 

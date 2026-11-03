@@ -52,26 +52,25 @@ def test_tracker_details_extract_only_release_metadata():
     assert kz['description'] == 'Описание фильма.' and kz['director'] == 'Автор'
 
 
-def test_open_card_does_not_wait_for_trackers_and_availability_is_live_only(tmp_path):
+def test_open_card_returns_persistent_availability_before_background_refresh(tmp_path):
     async def check():
         catalog = Catalog(Store(tmp_path), {'providers': ['kinozal'], 'torapi_url': 'http://localhost:1'})
         item = normalize('kinozal', {'Id': '1', 'Title': 'Example (2024) 1080p', 'Seeds': 1})
         item.update(description='Synopsis', poster='https://example.org/poster.jpg', checked_at=0)
-        missing = dict(item, id='kinozal:2', source_id='2')
+        missing = dict(item, id='kinozal:2', source_id='2', seeds=0, availability_checked_at=0)
         catalog.put(item); catalog.put(missing)
         calls = []
         blocked = asyncio.Event()
         async def refresh(provider, query):
             calls.append((provider, query))
             await blocked.wait()
-            updated = dict(item, seeds=12, checked_at=__import__('time').time())
+            updated = dict(item, seeds=12, availability_checked_at=__import__('time').time())
             catalog.put(updated)
-            catalog.remember_availability(updated)
         catalog.provider_search = refresh
         try:
             result = await asyncio.wait_for(catalog.movie(item['movie']),0.2)
             by_id = {r['id']: r for r in result['releases']}
-            assert not by_id[item['id']]['availability_known']
+            assert by_id[item['id']]['availability_known'] and by_id[item['id']]['seeds'] == 1
             assert by_id[missing['id']]['swarm_stale']
             await catalog.movie(item['movie'])
             blocked.set()
@@ -81,8 +80,10 @@ def test_open_card_does_not_wait_for_trackers_and_availability_is_live_only(tmp_
             assert calls == [('kinozal','Example')]
             assert by_id[item['id']]['seeds'] == 12 and by_id[item['id']]['availability_known']
             assert not by_id[missing['id']]['availability_known']
-            catalog.availability.clear()  # Restart cannot turn persisted old counters into current availability.
-            assert not catalog.source_public(catalog.release(item['id']))['availability_known']
+            restarted = Catalog(catalog.store, catalog.config)
+            assert restarted.source_public(restarted.release(item['id']))['seeds'] == 12
+            assert restarted.source_public(restarted.release(item['id']))['availability_known']
+            await restarted.close()
         finally:
             await catalog.close()
     asyncio.run(check())

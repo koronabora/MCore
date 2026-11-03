@@ -43,6 +43,8 @@ class Store:
                 CREATE TABLE IF NOT EXISTS release_search_keys (release TEXT PRIMARY KEY, row_id INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS season_metadata (movie TEXT, season INTEGER, total INTEGER, origin TEXT, PRIMARY KEY(movie,season));
                 CREATE TABLE IF NOT EXISTS external_episodes (movie TEXT, episode TEXT, external_id TEXT, season INTEGER, number INTEGER, PRIMARY KEY(movie,episode));
+                CREATE TABLE IF NOT EXISTS image_jobs (key TEXT PRIMARY KEY, url TEXT, kind TEXT, due REAL, attempts INTEGER DEFAULT 0, completed REAL DEFAULT 0, error TEXT DEFAULT '');
+                CREATE INDEX IF NOT EXISTS image_jobs_due ON image_jobs(completed,due);
             ''')
             columns = {r['name'] for r in db.execute('PRAGMA table_info(history)')}
             for name, kind in [('torrent', 'TEXT'), ('file', 'INTEGER')]:

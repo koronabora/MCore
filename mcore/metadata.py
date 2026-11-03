@@ -63,8 +63,8 @@ def parse_detail(provider, html, url):
     image = soup.select_one('meta[property="og:image"]') if provider == 'kinozal' else None
     poster = urljoin(url, image.get('content', '')) if image else ''
     pictures = []
-    for img in root.select('img.postImg, img.postImgAligned'):
-        src = img.get('src') or img.get('data-src', '')
+    for img in root.select('.postImg, .postImgAligned'):
+        src = img.get('src') or img.get('data-src') or (img.get('title', '') if img.name == 'var' else '')
         if src and usable_image_url(src):
             pictures.append(urljoin(url, src))
     if not poster and pictures:

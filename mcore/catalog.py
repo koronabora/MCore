@@ -10,6 +10,7 @@ import httpx
 from rapidfuzz.fuzz import WRatio
 from .jackett import Jackett
 from .metadata import Metadata, clean_description
+from .images import ImageCache
 
 log = logging.getLogger(__name__)
 
@@ -82,6 +83,7 @@ def normalize(provider, row):
             'size': str(row.get('Size') or row.get('size') or ''),
             'seeds': number(row.get('Seeds', row.get('seeds', 0))),
             'peers': number(row.get('Peers', row.get('peers', 0))),
+            'availability_checked_at': time.time() if re.search(r'\d', str(row.get('Seeds', row.get('seeds', '')) or '')) or row.get('Seeds', row.get('seeds')) == 0 else 0,
             'magnet': row.get('Magnet') or row.get('magnet') or '',
             'audio': '', 'screenshots': [], 'checked_at': time.time()}
 
@@ -98,11 +100,22 @@ class Catalog:
         self.refresh_tasks = set()
         self.movie_refresh = {}
         self.search_refresh = {}
-        self.availability = {}
+        self.images = ImageCache(store)
         with store.connect() as db:
             existing = [json.loads(row['data']) for row in db.execute('SELECT data FROM releases')]
+            recheck_images = not db.execute("SELECT 1 FROM sync_state WHERE key='lazy-images-057'").fetchone()
+            image_rechecks = {old['id'] for old in existing if recheck_images and old['provider'] == 'rutracker'
+                              and old.get('detail_verified') and not old.get('poster') and not old.get('screenshots')}
+            if image_rechecks:
+                db.execute("UPDATE sync_jobs SET completed=0,due=0 WHERE kind='detail' AND json_extract(payload,'$.release') IN (SELECT value FROM json_each(?))", (json.dumps(list(image_rechecks)),))
             # Reindex as one transaction; thousands of individual fsyncs delay API startup.
             for old in existing:
+                if old['id'] in image_rechecks:
+                    old['metadata_at'] = 0
+                    db.execute('UPDATE releases SET data=? WHERE id=?', (json.dumps(old,ensure_ascii=False),old['id']))
+                if 'availability_checked_at' not in old and (old.get('seeds', 0) > 0 or old.get('peers', 0) > 0):
+                    old['availability_checked_at'] = old.get('checked_at', 0)
+                    db.execute('UPDATE releases SET data=? WHERE id=?', (json.dumps(old,ensure_ascii=False),old['id']))
                 description = clean_description(old.get('description', ''))
                 if description != old.get('description', ''):
                     old['description'] = description
@@ -135,9 +148,11 @@ class Catalog:
                     db.execute('INSERT INTO release_search_keys VALUES (?,?)', (item['id'],row_id))
                 db.execute("INSERT INTO sync_state VALUES ('search-index-051','done')")
             # Backfill the durable metadata queue, including releases never opened by a user.
+            db.execute("INSERT OR IGNORE INTO sync_state VALUES ('lazy-images-057','done')")
             for row in db.execute('SELECT data FROM releases').fetchall():
                 item = json.loads(row['data'])
                 if self.enabled(item):
+                    self.images.enqueue(item, db)
                     db.execute('INSERT OR IGNORE INTO source_index_jobs(release,due,completed) VALUES (?,?,CASE WHEN EXISTS(SELECT 1 FROM source_files WHERE release=?) THEN ? ELSE 0 END)',
                                (item['id'], time.time(), item['id'], time.time()))
 
@@ -145,6 +160,7 @@ class Catalog:
         for task in self.refresh_tasks:
             task.cancel()
         await asyncio.gather(*self.refresh_tasks, return_exceptions=True)
+        await self.images.close()
         await self.client.aclose()
         if self.jackett:
             await self.jackett.client.aclose()
@@ -165,6 +181,9 @@ class Catalog:
                 item['search_queries'] = list(dict.fromkeys(item.get('search_queries', []) + old.get('search_queries', [])))[:16]
                 for field in ('director', 'description', 'poster', 'magnet', 'audio', 'screenshots'):
                     item[field] = item.get(field) or old.get(field, '')
+                if item.get('availability_checked_at', 0) < old.get('availability_checked_at', 0):
+                    for field in ('seeds', 'peers', 'availability_checked_at'):
+                        item[field] = old.get(field, 0)
                 for field in ('metadata_at', 'dimensions', 'torrent_id', 'external_ids', 'screenshots_at', 'detail_series'):
                     if field not in item and field in old:
                         item[field] = old[field]
@@ -209,6 +228,7 @@ class Catalog:
             item['description'] = clean_description(item.get('description', ''))
             db.execute('INSERT OR REPLACE INTO releases VALUES (?,?,?,?)',
                        (item['id'], item['movie'], json.dumps(item, ensure_ascii=False), time.time()))
+            self.images.enqueue(item, db)
             if not prior or self.search_terms(old) != self.search_terms(item):
                 db.execute('DELETE FROM release_search WHERE rowid=(SELECT row_id FROM release_search_keys WHERE release=?)', (item['id'],))
                 row_id = db.execute('INSERT INTO release_search(release,terms) VALUES (?,?)', (item['id'], self.search_terms(item))).lastrowid
@@ -239,7 +259,6 @@ class Catalog:
                                 item.update(download=row['download'], description=row['description'], poster=row['poster'],
                                             search_queries=[query.casefold()] if query else [])
                                 self.put(item, db)
-                                self.remember_availability(item)
                     return None
                 response = await self.client.get('/api/search/title/' + provider, params={'query': query})
                 if response.status_code == 400:
@@ -252,7 +271,6 @@ class Catalog:
                     item = normalize(provider, row)
                     if item:
                         self.put(item)
-                        self.remember_availability(item)
             return None
         except (httpx.HTTPError, ValueError, TypeError):
             log.warning('Provider search unavailable: %s', provider)
@@ -312,15 +330,15 @@ class Catalog:
         result['animated'] = Catalog.animated(item)
         return result
 
-    def remember_availability(self, item):
-        self.availability[item['id']] = dict(seeds=item.get('seeds', 0), peers=item.get('peers', 0), availability_checked_at=time.time())
-
     def source_public(self, item):
         result = self.public(item)
-        current = self.availability.get(item['id'], {})
-        known = current.get('availability_checked_at', 0) > time.time()-300
-        result.update(current if known else dict(seeds=0, peers=0, availability_checked_at=0))
-        result.update(availability_known=known, swarm_stale=not known)
+        checked = item.get('availability_checked_at', 0)
+        # Old releases predate explicit known/unknown counters. Positive counts
+        # prove an observation; legacy zeros may have been parser defaults.
+        if not checked and (item.get('seeds', 0) > 0 or item.get('peers', 0) > 0):
+            checked = item.get('checked_at', 0)
+        result.update(availability_checked_at=checked, availability_known=bool(checked),
+                      swarm_stale=not checked or checked < time.time()-1800)
         return result
 
     def background(self, key, mapping, operation, cooldown=60):
@@ -425,7 +443,7 @@ class Catalog:
         items = self.movie_releases(mid)
         if not items:
             return None
-        self.background(mid, self.movie_refresh, lambda: self.refresh_movie(mid))
+        self.background(mid, self.movie_refresh, lambda: self.refresh_movie(mid), cooldown=300)
         return self.movie_snapshot(mid, items)
 
     def movie_snapshot(self, mid, items=None):
@@ -443,20 +461,32 @@ class Catalog:
             return
         async def refresh(provider):
             try:
-                return await asyncio.wait_for(self.provider_search(provider, items[0]['title']), timeout=20)
+                return await asyncio.wait_for(self.provider_search(provider, items[0]['title']), timeout=150)
             except TimeoutError:
                 return provider
         providers = {i['provider'] for i in items if i['provider'] in self.config['providers']}
-        await asyncio.gather(*(refresh(p) for p in providers))
         # One useful detail per card is enough for its poster and synopsis.
         if not any(i.get('description') and i.get('poster') for i in items):
             for item in sorted(items, key=lambda i: (i['provider'] != 'kinozal', -i.get('seeds', 0)))[:2]:
                 try:
-                    detailed = await asyncio.wait_for(self.detail(item['id']), timeout=30)
+                    detailed = await asyncio.wait_for(self.detail(item['id']), timeout=80)
                 except TimeoutError:
                     continue
                 if detailed and detailed.get('description') and detailed.get('poster'):
                     break
+        # Persist refreshed counters before the next client poll reads them.
+        await asyncio.gather(*(refresh(p) for p in providers))
+
+    async def refresh_screenshots(self, rid):
+        item = self.release(rid)
+        if item and not item.get('screenshots') and item['provider'] == 'kinozal' and self.metadata:
+            screenshots = await self.metadata.screenshots(item['provider'], item['source_id'])
+            # Re-read after network I/O so newer counters/details are preserved.
+            item = self.release(rid)
+            if item:
+                item['screenshots'] = screenshots or item.get('screenshots', [])
+                item['screenshots_at'] = time.time()
+                self.put(item)
 
     async def enrich(self, movies):
         async def one(movie):

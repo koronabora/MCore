@@ -15,7 +15,6 @@ from .config import load
 from .store import Store
 from .catalog import Catalog
 from .torrents import Torrents, byte_range
-from .images import image_bytes
 from .inspection import Inspection
 from . import episodes
 from . import telemetry
@@ -33,7 +32,7 @@ async def lifespan(app):
     async def index_start(rid):
         return (await start(Start(release=rid), uid='indexer'))['id']
     app.state.source_index = SourceIndex(app.state.store, app.state.catalog, app.state.torrents, index_start)
-    tasks = [asyncio.create_task(app.state.catalog.synchronize()), asyncio.create_task(app.state.torrents.maintain()), asyncio.create_task(app.state.torrents.alerts()), asyncio.create_task(app.state.source_index.run()), asyncio.create_task(telemetry.publish(app.state.torrents, config['state_dir']))]
+    tasks = [asyncio.create_task(app.state.catalog.synchronize()), asyncio.create_task(app.state.catalog.images.run()), asyncio.create_task(app.state.torrents.maintain()), asyncio.create_task(app.state.torrents.alerts()), asyncio.create_task(app.state.source_index.run()), asyncio.create_task(telemetry.publish(app.state.torrents, config['state_dir']))]
     yield
     for task in tasks:
         task.cancel()
@@ -163,7 +162,8 @@ async def movie_sources(mid: str, since: str = '', uid=Depends(user)):
     if not releases:
         raise HTTPException(404, 'Movie not found')
     catalog = app.state.catalog
-    catalog.background(mid, catalog.movie_refresh, lambda: catalog.refresh_movie(mid))
+    catalog.background(mid, catalog.movie_refresh, lambda: catalog.refresh_movie(mid), cooldown=300)
+    app.state.source_index.schedule(releases)
     aliases = list({mid, *(r['movie'] for r in releases), *(a for r in releases for a in r.get('movie_aliases', []))})
     version = episodes.version(app.state.store, releases, aliases, uid)
     result = {'unchanged': True, 'indexing': episodes.pending(app.state.store,releases)} if since == version else episodes.catalog(app.state.store, releases, aliases, uid)
@@ -171,6 +171,8 @@ async def movie_sources(mid: str, since: str = '', uid=Depends(user)):
         result['availability'] = [{k:v for k,v in app.state.catalog.source_public(r).items() if k in ('id','seeds','peers','availability_known','availability_checked_at','swarm_stale')} for r in releases]
     else:
         result['releases'] = [app.state.catalog.source_public(r) for r in releases]
+        snapshot = catalog.movie_snapshot(mid, releases)
+        result.update({k: snapshot[k] for k in ('title', 'year', 'director', 'description', 'series')})
     result['sources_version'] = version
     return result
 
@@ -217,21 +219,24 @@ async def poster(mid: str, uid=Depends(user)):
     items = app.state.catalog.movie_releases(mid)
     url = next((item['poster'] for item in items if item.get('poster')), None)
     if not url:
-        for item in sorted(items, key=lambda i: (i['provider'] != 'kinozal', -i.get('seeds', 0)))[:2]:
-            detail = await app.state.catalog.detail(item['id'])
-            if detail and detail.get('poster'):
-                url = detail['poster']
-                break
-    if not url:
+        catalog = app.state.catalog
+        catalog.background(mid, catalog.movie_refresh, lambda: catalog.refresh_movie(mid), cooldown=300)
         raise HTTPException(404, 'Poster unavailable')
     urls = list(dict.fromkeys([url]+[i['poster'] for i in app.state.catalog.movie_releases(mid) if i.get('poster')]))
     content = None
-    for candidate in urls[:3]:
-        try:
-            content, media_type = await image_bytes(candidate, poster=True)
+    cache = app.state.catalog.images
+    for candidate in urls:
+        cached = await cache.cached(candidate, 'poster')
+        if cached:
+            content, media_type = cached
             break
-        except (ValueError, OSError, httpx.HTTPError):
-            continue
+    if content is None:
+        for candidate in urls[:3]:
+            try:
+                content, media_type = await cache.get(candidate, 'poster')
+                break
+            except (ValueError, OSError, TimeoutError, httpx.HTTPError):
+                continue
     if content is None:
         raise HTTPException(502, 'Poster source unavailable')
     director = next((item.get('director') for item in app.state.catalog.movie_releases(mid) if item.get('director')), '')
@@ -242,22 +247,17 @@ async def poster(mid: str, uid=Depends(user)):
 async def screenshot(rid: str, index: int, uid=Depends(user)):
     if not 0 <= index <= 2:
         raise HTTPException(404, 'Screenshot not found')
-    release = await app.state.catalog.detail(rid)
+    release = app.state.catalog.release(rid)
     if not release:
         raise HTTPException(404, 'Release not found')
     try:
         sources = release.get('screenshots') or []
-        if not sources and release['provider'] == 'kinozal' and app.state.catalog.metadata:
-            lock = app.state.catalog.detail_locks.setdefault('screens:'+rid, asyncio.Lock())
-            async with lock:
-                release = app.state.catalog.release(rid)
-                if release.get('screenshots_at', 0) < time.time()-900:
-                    release['screenshots'] = await app.state.catalog.metadata.screenshots('kinozal', release['source_id'])
-                    release['screenshots_at'] = time.time()
-                    app.state.catalog.put(release)
-                sources = release.get('screenshots') or []
+        if not sources and release['provider'] != 'local':
+            catalog = app.state.catalog
+            catalog.background('screens:'+rid, catalog.movie_refresh,
+                               lambda: catalog.refresh_screenshots(rid), cooldown=900)
         if index < len(sources):
-            content, media_type = await image_bytes(sources[index], screenshot=True)
+            content, media_type = await app.state.catalog.images.get(sources[index], 'screenshot')
         else:
             content, media_type = await app.state.inspection.frame(release, index), 'image/jpeg'
     except (ValueError, RuntimeError, KeyError, OSError, TimeoutError, httpx.HTTPError):

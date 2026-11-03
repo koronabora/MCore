@@ -46,6 +46,7 @@ class Synchronizer:
             known = db.execute('SELECT count(*) FROM releases').fetchone()[0]
             last = db.execute('SELECT max(completed) FROM sync_jobs').fetchone()[0]
             files = db.execute('SELECT count(*) files,count(DISTINCT release) releases FROM source_files').fetchone()
+            images = dict(db.execute('SELECT count(*) total,sum(completed>0) completed,sum(completed=0 AND attempts>0) retrying FROM image_jobs').fetchone())
             sources = dict(db.execute('SELECT count(*) total,sum(completed>0) completed,sum(completed=0 AND due<=?) ready,sum(completed=0 AND due>?) waiting,sum(completed=0 AND attempts>0) retrying FROM source_index_jobs', (time.time(),time.time())).fetchone())
             providers = [dict(r) for r in db.execute("SELECT json_extract(data,'$.provider') provider,count(*) releases FROM releases GROUP BY provider")]
             pages = db.execute("SELECT provider,payload,completed,attempts,error,due FROM sync_jobs WHERE kind='archive'").fetchall()
@@ -64,11 +65,11 @@ class Synchronizer:
             entry['pending_first_pass'] = entry['pages_discovered']-entry['pages_visited']
             entry['discovered_pages_visited'] = entry['pending_first_pass']==0 and entry['retrying']==0
         return {'known_releases': known, 'last_success': last, 'jobs': [dict(r) for r in rows], 'interval_seconds': self.catalog.config['sync_seconds'],
-                'file_index': dict(files), 'source_jobs': sources, 'providers': providers, 'sections': list(sections.values()),
+                'file_index': dict(files), 'image_cache': images, 'source_jobs': sources, 'providers': providers, 'sections': list(sections.values()),
                 'coverage_note': 'Counts cover discovered pages, not a claim that every tracker release is indexed.'}
 
     async def step(self):
-        kinds = ('archive', 'archive', 'detail', 'search')
+        kinds = ('archive', 'detail', 'detail', 'screenshots', 'search')
         job = None
         with self.store.connect() as db:
             for i in range(len(kinds)):
@@ -92,6 +93,11 @@ class Synchronizer:
                 item = await self.catalog.detail(payload['release'])
                 if item and item.get('metadata_at', 0) < time.time()-86400+901 and self.catalog.jackett:
                     raise ValueError('Detail temporarily unavailable')
+                if item and provider == 'kinozal' and not item.get('screenshots'):
+                    with self.store.connect() as db:
+                        self.enqueue(db, 'screenshots', provider, {'release': item['id']})
+            elif job['kind'] == 'screenshots':
+                await self.catalog.refresh_screenshots(payload['release'])
             else:
                 rows, links = await archive.page(self.catalog.metadata, provider, payload['path'])
                 from .catalog import normalize
@@ -103,7 +109,6 @@ class Synchronizer:
                         item = normalize(provider, row)
                         if item:
                             self.catalog.put(item, db)
-                            self.catalog.remember_availability(item)
                             db.execute('INSERT OR REPLACE INTO archive_seen VALUES (?,?,?,?)', (provider,archive.section(provider,payload['path']),item['id'],time.time()))
                             self.enqueue(db, 'detail', provider, {'release': item['id']})
                     db.execute('INSERT OR REPLACE INTO sync_state VALUES (?,?)', ('page:'+provider+payload['path'], fingerprint))
