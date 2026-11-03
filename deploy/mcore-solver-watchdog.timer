@@ -1,0 +1,10 @@
+[Unit]
+Description=Check FlareSolverr recovery conditions
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=30s
+Unit=mcore-solver-watchdog.service
+
+[Install]
+WantedBy=timers.target

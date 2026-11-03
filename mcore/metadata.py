@@ -1,6 +1,7 @@
 """Public tracker detail metadata, fetched only on MCore through FlareSolverr."""
 import asyncio
 import re
+import time
 from html import unescape
 from urllib.parse import urljoin
 from bs4 import BeautifulSoup
@@ -101,7 +102,9 @@ class Metadata:
         self.url = config.get('flaresolverr_url', 'http://127.0.0.1:8191/v1')
         self.sites = config.get('detail_sites', {'kinozal': 'https://kinozal.me', 'rutracker': 'https://rutracker.org'})
         self.client = httpx.AsyncClient(timeout=75, trust_env=False)
-        self.limit = asyncio.Semaphore(4)
+        self.limit = asyncio.Semaphore(1)
+        self.retry_at = 0
+        self.failures = 0
 
     async def detail(self, provider, rid):
         if provider not in self.sites or not str(rid).isdigit():
@@ -112,11 +115,25 @@ class Metadata:
     async def html(self, provider, path):
         url = self.sites[provider] + path
         async with self.limit:
-            response = await self.client.post(self.url, json={'cmd': 'request.get', 'url': url, 'maxTimeout': 60000})
-            response.raise_for_status()
-            data = response.json()
-        if data.get('status') != 'ok':
-            raise ValueError('Tracker detail unavailable')
+            if time.monotonic() < self.retry_at:
+                raise ValueError('Tracker detail cooling down')
+            try:
+                response = await self.client.post(self.url, json={'cmd': 'request.get', 'url': url, 'maxTimeout': 60000})
+                response.raise_for_status()
+                data = response.json()
+                if data.get('status') != 'ok':
+                    raise ValueError('Tracker detail unavailable')
+            except (httpx.HTTPError, ValueError) as error:
+                self.failures += 1
+                delay = min(900, 60*2**min(self.failures-1, 4))
+                if isinstance(error, httpx.HTTPStatusError):
+                    retry = error.response.headers.get('Retry-After', '')
+                    if retry.isdigit():
+                        delay = max(5, min(900, int(retry)))
+                self.retry_at = time.monotonic()+delay
+                raise
+            self.failures = 0
+            self.retry_at = time.monotonic()+5
         return data['solution']['response']
 
     async def screenshots(self, provider, rid):

@@ -114,7 +114,7 @@ class Synchronizer:
                 db.execute("UPDATE sync_jobs SET completed=?,due=?,attempts=0,error='' WHERE id=?", (time.time(), time.time()+interval, job['id']))
         except (ValueError, OSError, TimeoutError, KeyError, RuntimeError, httpx.HTTPError) as error:
             with self.store.connect() as db:
-                delay = min(self.catalog.config['sync_seconds'], 30*2**min(job['attempts'], 10))
+                delay = min(86400, 300*2**min(job['attempts'], 9))
                 db.execute('UPDATE sync_jobs SET attempts=attempts+1,error=?,due=? WHERE id=?', (type(error).__name__, time.time()+delay, job['id']))
         self.catalog.sync_status = self.progress()
         return True
@@ -126,4 +126,4 @@ class Synchronizer:
                 self.seed(); seeded = time.monotonic()
             self.catalog.sync_status = self.progress()
             await self.step()
-            await asyncio.sleep(self.catalog.config.get('sync_request_delay', 3))
+            await asyncio.sleep(max(10, self.catalog.config.get('sync_request_delay', 3)))

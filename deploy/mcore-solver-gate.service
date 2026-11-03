@@ -1,0 +1,22 @@
+[Unit]
+Description=MCore shared FlareSolverr admission control
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+User=mcore
+Group=mcore
+WorkingDirectory=/opt/mcore/app
+EnvironmentFile=/etc/mcore/solver-gate.env
+ExecStart=/opt/mcore/venv/bin/python -m uvicorn mcore.solver_gate:app --host ${SOLVER_GATE_HOST} --port 8193 --workers 1 --no-access-log
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=90
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
