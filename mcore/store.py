@@ -23,6 +23,8 @@ class Store:
                 CREATE TABLE IF NOT EXISTS releases (id TEXT PRIMARY KEY, movie TEXT, data TEXT, updated REAL);
                 CREATE INDEX IF NOT EXISTS releases_movie ON releases(movie);
                 CREATE INDEX IF NOT EXISTS releases_torrent ON releases(json_extract(data,'$.torrent_id'));
+                CREATE INDEX IF NOT EXISTS releases_magnet_ready ON releases(id)
+                    WHERE substr(json_extract(data,'$.magnet'),1,7)='magnet:';
                 CREATE TABLE IF NOT EXISTS torrents (id TEXT PRIMARY KEY, magnet TEXT, added REAL, size INTEGER DEFAULT 0);
                 CREATE TABLE IF NOT EXISTS media_info (torrent TEXT, file INTEGER, data TEXT, PRIMARY KEY(torrent,file));
                 CREATE TABLE IF NOT EXISTS episode_files (release TEXT, torrent TEXT, file INTEGER, movie TEXT, episode TEXT, season INTEGER, number INTEGER, name TEXT, PRIMARY KEY(torrent,file));

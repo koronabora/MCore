@@ -40,9 +40,23 @@ metadata jobs, SQLite failed to open the database and the worker exited. Set
 LimitNOFILE=65536 for MCore; the BitTorrent connection cap remains unchanged.
 SourceIndex now exports source-index-stats.json with active/preparing counts,
 ready handoff count, limit and timestamp, and logs fatal worker exceptions.
+Saved-magnet candidate selection uses a partial SQLite index and a small batch;
+website-preparation candidates remain bounded to 128 rather than inheriting the
+1024 peer frontier. This avoids repeatedly parsing the full release JSON catalog
+while filling peer slots and keeps foreground API work responsive.
 
 Initial post-tuning 120.33s sample: stored inventories increased by 12 (11
 RuTracker, one Kinozal), versus two in the 60.26s baseline. This sample was
 interrupted by the descriptor exhaustion and browser challenge timeouts, so it
 does not establish sustained throughput. The solver backoff correctly remained
 enabled after challenge failures rather than immediately repeating requests.
+
+After raising the descriptor budget, a 120.32s observation found 377 additional
+releases (280 RuTracker, 97 Kinozal), 12 additional visited archive pages (7/5),
+and 14 additional stored manifests (12/2). Approximate observed rates: 188 new
+releases/min, six archive pages/min, seven new inventories/min. Source job
+completion rose by 40, including reprocessing cached inventories; this is not
+40 newly discovered inventories. These short samples are workload-dependent.
+The worker reached 553 active tasks; later most available magnets entered retry
+after peer metadata timeouts (542 pending releases report that error). Capacity
+1024 does not guarantee enough prepared, responsive swarms to occupy every slot.

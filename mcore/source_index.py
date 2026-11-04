@@ -55,7 +55,7 @@ class SourceIndex:
                     for ready in (True,False):
                         for r in db.execute('''SELECT j.*,p.torrent AS prepared_torrent FROM source_index_jobs j
                             LEFT JOIN source_prepared p ON p.release=j.release WHERE j.completed=0 AND j.due<=?
-                            AND (p.release IS NOT NULL)=? ORDER BY j.due LIMIT ?''',(now,int(ready),max(128,self.concurrency+self.preparation_concurrency))):
+                            AND (p.release IS NOT NULL)=? ORDER BY j.due LIMIT ?''',(now,int(ready),max(128,self.concurrency+self.preparation_concurrency) if ready else 128)):
                             candidates[r['release']]=r
                     requested = [rid for rid, value in self.requested.items() if value[0] > now-300]
                     if requested:
@@ -117,11 +117,11 @@ class SourceIndex:
                 ON j.release=p.release WHERE j.completed=0 AND j.due<=?''',(time.time(),)).fetchone()[0]
             capacity = min(32, max(0, self.concurrency-ready))
             if not capacity: return
-            rows = db.execute('''SELECT j.*,r.data FROM source_index_jobs j
-                JOIN releases r ON r.id=j.release LEFT JOIN source_prepared p ON p.release=j.release
+            rows = db.execute('''SELECT j.*,r.data FROM releases r INDEXED BY releases_magnet_ready
+                JOIN source_index_jobs j ON r.id=j.release LEFT JOIN source_prepared p ON p.release=j.release
                 WHERE j.completed=0 AND j.due<=? AND p.release IS NULL
-                AND json_extract(r.data,'$.magnet') LIKE 'magnet:%' LIMIT ?''',
-                (time.time(),capacity+len(busy))).fetchall()
+                AND substr(json_extract(r.data,'$.magnet'),1,7)='magnet:' LIMIT ?''',
+                (time.time(),capacity+self.preparation_concurrency)).fetchall()
         count = 0
         for row in rows:
             if row['release'] in busy: continue
