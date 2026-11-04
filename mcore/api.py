@@ -329,6 +329,10 @@ async def start_release(body, metadata_only=False):
         release = await app.state.catalog.detail(body.release)
     if not release:
         raise HTTPException(404, 'Release not found')
+    if release.get('torrent_id'):
+        key = await app.state.torrents.restore_cached(release['torrent_id'], metadata_only=metadata_only)
+        if key:
+            return {'id': key}
     try:
         from .sources import resolve
         source = await resolve(app.state.catalog, release)

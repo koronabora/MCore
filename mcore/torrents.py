@@ -129,13 +129,17 @@ class Torrents:
         else:
             params.flags |= lt.torrent_flags.disable_pex
 
-    async def add(self, magnet, metadata_only=False):
+    async def add(self, magnet, metadata_only=False, expected_key=None):
         metadata = magnet if isinstance(magnet, bytes) else None
         if metadata is not None:
             params = lt.add_torrent_params()
             params.ti = lt.torrent_info(metadata)
             magnet = lt.make_magnet_uri(params.ti)
             key = str(params.ti.info_hashes().get_best())
+            if expected_key is not None:
+                from .torrent_identity import validate
+                validate(expected_key, params.ti.info_hashes())
+                key = expected_key
         else:
             if not magnet.startswith('magnet:?'):
                 raise ValueError('Source has no magnet link')
@@ -168,6 +172,21 @@ class Torrents:
             if not metadata_only:
                 self.activate(key)
             return key
+
+    async def restore_cached(self, key, metadata_only=False):
+        if not re.fullmatch(r'(?:[a-f0-9]{40}|[a-f0-9]{64})', key or ''):
+            return None
+        path = self.resume / (key+'.torrent')
+        if not path.is_file():
+            return None
+        try:
+            metadata = path.read_bytes()
+            from .torrent_identity import validate
+            validate(key, lt.torrent_info(metadata).info_hashes())
+        except (OSError, ValueError, RuntimeError):
+            log.warning('Cached torrent metadata unavailable or invalid for %s', key)
+            return None
+        return await self.add(metadata, metadata_only=metadata_only, expected_key=key)
 
     def activate(self, key):
         if key in self.metadata_only:
