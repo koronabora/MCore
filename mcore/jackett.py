@@ -22,7 +22,9 @@ class Jackett:
     async def search(self, provider, query):
         tracker_control.check()
         with self.gate.request(provider):
-            return await asyncio.wait_for(self._guarded_search(provider, query), 150)
+            result = await asyncio.wait_for(self._guarded_search(provider, query), 150)
+            self.gate.observe(provider, 'ok', len(result))
+            return result
 
     async def _guarded_search(self, provider, query):
         lock = self.search_locks.setdefault(provider, asyncio.Lock())

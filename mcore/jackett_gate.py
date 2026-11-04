@@ -34,6 +34,20 @@ class Gate:
                 provider TEXT PRIMARY KEY, due REAL NOT NULL DEFAULT 0,
                 failures INTEGER NOT NULL DEFAULT 0, reason TEXT NOT NULL DEFAULT '',
                 owner TEXT NOT NULL DEFAULT '', lease REAL NOT NULL DEFAULT 0)''')
+            db.execute('''CREATE TABLE IF NOT EXISTS observations (
+                provider TEXT PRIMARY KEY, checked REAL NOT NULL, status TEXT NOT NULL,
+                results INTEGER)''')
+
+    def observe(self, provider, status, results=None):
+        with self.db() as db:
+            db.execute('''INSERT INTO observations VALUES (?,?,?,?) ON CONFLICT(provider)
+                DO UPDATE SET checked=excluded.checked,status=excluded.status,results=excluded.results
+                WHERE excluded.checked>=observations.checked''', (provider,self.clock(),status,results))
+
+    def observations(self):
+        with self.db() as db:
+            return {provider:dict(checked=checked,status=status,results=results)
+                    for provider,checked,status,results in db.execute('SELECT * FROM observations')}
 
     @contextmanager
     def db(self):
@@ -74,6 +88,7 @@ class Gate:
                 failed = failures+1
                 reason = 'auth' if isinstance(error, AuthRequired) or is_auth(str(error)) else 'unavailable'
                 delay = max(300 if reason == 'auth' else 60, min(900, 60*2**min(failed-1, 4)))
+                self.observe(provider, 'auth' if reason == 'auth' else 'error')
             raise
         finally:
             with self.db() as db:

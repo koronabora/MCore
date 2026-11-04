@@ -72,6 +72,20 @@ class TrackerChecks:
 
     async def check(self, client, now):
         """One actual Jackett query per tick; defer while the shared solver is busy."""
+        for provider, observed in self.gate.observations().items():
+            if provider not in self.providers:
+                continue
+            row = self.state.setdefault(provider, {})
+            if observed['checked'] <= row.get('checked', 0):
+                continue
+            row.update(checked=observed['checked'], status=observed['status'],
+                       deferred='', deferred_since=0)
+            if observed['status'] == 'ok':
+                row.update(success=observed['checked'], results=observed['results'],
+                           message='Подтверждён успешный поиск через Jackett')
+            else:
+                row.pop('results', None)
+                row['message'] = 'Нужна авторизация/капча в Jackett' if observed['status']=='auth' else 'Ошибка обращения к Jackett'
         if tracker_control.paused():
             return
         settings = self.config.get('jackett')
@@ -107,6 +121,7 @@ class TrackerChecks:
                 if errors.strip() or not isinstance(data.get('Results'), list):
                     raise ValueError('Jackett indexer unavailable')
                 row.update(status='ok', message='Поиск через Jackett выполнен', results=len(data['Results']), success=now)
+                self.gate.observe(provider, 'ok', len(data['Results']))
         except (Deferred, tracker_control.TrackerPaused):
             row['deferred'] = 'Запросы приостановлены или трекер занят'
             row.setdefault('deferred_since', now)

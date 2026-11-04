@@ -88,6 +88,35 @@ def test_tracker_failure_does_not_reuse_old_result_count(tmp_path):
     assert state['rutracker'].get('results') is None
 
 
+def test_shared_search_success_prevents_probe_starvation_without_hiding_auth_failure(tmp_path):
+    from mcore.jackett_gate import Gate, AuthRequired
+    producer = Gate(tmp_path, clock=lambda: 2000)
+    state = {'rutracker': {'status':'error','checked':1,'message':'old HTTP 404'}}
+    checker = TrackerChecks({'state_dir':str(tmp_path),'providers':['rutracker'],
+                             'jackett':{'url':'http://jackett'}},state)
+    def forbidden(request):
+        raise AssertionError('Fresh production search must avoid an extra probe')
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(forbidden)) as client:
+            producer.observe('rutracker','ok',12)
+            await checker.check(client,2001)
+            assert state['rutracker']['status']=='ok'
+            assert state['rutracker']['checked']==2000 and state['rutracker']['results']==12
+            producer.clock=lambda:2002
+            with pytest.raises(AuthRequired):
+                with producer.request('rutracker'):
+                    raise AuthRequired('captcha')
+            await checker.check(client,2003)
+            assert state['rutracker']['status']=='auth' and 'results' not in state['rutracker']
+            # A late older success must not hide a newer auth failure.
+            producer.clock=lambda:1999
+            producer.observe('rutracker','ok',50)
+            await checker.check(client,2004)
+            assert state['rutracker']['status']=='auth'
+            assert state['rutracker']['success']==2000
+    asyncio.run(run())
+
+
 def test_authorization_ignores_other_chats_bots_and_noncommands():
     snapshot = {'time':100, 'problems':{'api':'down'}}
     def update(chat, text, bot=False):
