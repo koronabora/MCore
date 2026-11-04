@@ -10,9 +10,10 @@ import time
 import math
 import libtorrent as lt
 from .network import session_settings, validate_torrent
+from . import manifests
 
 log = logging.getLogger(__name__)
-VIDEO = {'.mkv', '.mp4', '.avi', '.webm', '.mov', '.m4v', '.ts'}
+VIDEO = manifests.PLAYABLE
 
 
 def cache_path(config):
@@ -210,6 +211,10 @@ class Torrents:
         self.handles.pop(key, None)
         self.last_used.pop(key, None)
         self.errors.pop(key, None)
+
+    def manifest(self, key):
+        info = self.handles[key].torrent_file()
+        return manifests.inventory(info) if info is not None else None
 
     def files(self, key):
         handle = self.handles[key]

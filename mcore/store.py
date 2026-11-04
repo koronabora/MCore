@@ -38,6 +38,7 @@ class Store:
                 CREATE TABLE IF NOT EXISTS identity_rechecks (release TEXT PRIMARY KEY, requested REAL, checked REAL DEFAULT 0, movie TEXT DEFAULT '', error TEXT DEFAULT '');
                 CREATE INDEX IF NOT EXISTS title_movie ON title_links(movie);
                 CREATE TABLE IF NOT EXISTS source_files (release TEXT, file INTEGER, data TEXT, PRIMARY KEY(release,file));
+                CREATE TABLE IF NOT EXISTS torrent_manifests (release TEXT PRIMARY KEY, torrent TEXT NOT NULL, data TEXT NOT NULL, updated REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS metadata_only_torrents (torrent TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS source_index_jobs (release TEXT PRIMARY KEY, due REAL, attempts INTEGER DEFAULT 0, error TEXT DEFAULT '', completed REAL DEFAULT 0);
                 CREATE INDEX IF NOT EXISTS source_index_due ON source_index_jobs(completed,due);

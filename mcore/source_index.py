@@ -1,7 +1,7 @@
 """Durable metadata-only indexing. No payload is requested by this worker."""
 import asyncio
 import time
-from . import episodes, tracker_control
+from . import episodes, tracker_control, manifests
 from .jackett_gate import Deferred
 
 
@@ -78,10 +78,12 @@ class SourceIndex:
             deadline = time.monotonic()+60
             while time.monotonic() < deadline:
                 files = self.torrents.files(key)
-                if files:
+                manifest = self.torrents.manifest(key) if hasattr(self.torrents, 'manifest') else None
+                if manifest is not None or files:
+                    manifests.save(self.store, rid, key, manifest)
                     episodes.register(self.store, self.catalog.release(rid), key, files)
                     with self.store.connect() as db:
-                        db.execute('UPDATE source_index_jobs SET completed=?,error=? WHERE release=?', (time.time(), '', rid))
+                        db.execute('UPDATE source_index_jobs SET completed=?,attempts=0,error=? WHERE release=?', (time.time(), '', rid))
                     return
                 await asyncio.sleep(1)
             raise TimeoutError('Метаданные пока недоступны от пиров')

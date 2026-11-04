@@ -5,6 +5,7 @@ import hashlib
 from contextlib import nullcontext
 from types import SimpleNamespace
 from . import series_numbering
+from . import manifests as torrent_manifests
 
 
 SOURCE_CATALOG_VERSION = 4
@@ -234,6 +235,7 @@ def catalog(store, releases, aliases, uid, ignore_derived=False):
     return dict(works=sorted(groups.values(), key=lambda x: (x['season'] if x['season'] is not None else 9999, x['number'] if x['number'] is not None else 9999, x['name'])),
                 complete_seasons=complete, season_totals=totals,
                 indexed_releases=list(manifests), indexing=pending(store, releases),
+                source_manifests=torrent_manifests.summaries(store, releases),
                 index_errors={rid: j['error'] for rid, j in jobs.items() if j['error']})
 
 

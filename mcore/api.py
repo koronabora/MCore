@@ -179,6 +179,21 @@ async def movie_sources(mid: str, since: str = '', uid=Depends(user)):
     return result
 
 
+@app.get('/v1/releases/{rid}/manifest')
+async def release_manifest(rid: str, offset: int = Query(default=0, ge=0), limit: int = Query(default=500, ge=1, le=1000), uid=Depends(user)):
+    release = app.state.catalog.release(rid)
+    if not release:
+        raise HTTPException(404, 'Release not found')
+    with app.state.store.connect() as db:
+        row = db.execute('SELECT torrent,data,updated FROM torrent_manifests WHERE release=?', (rid,)).fetchone()
+    if not row or release.get('torrent_id') and row['torrent'] != release['torrent_id']:
+        return {'release':rid, 'metadata_ready':False, 'files':[]}
+    data = json.loads(row['data'])
+    files = data.pop('files')
+    return dict(data, release=rid, metadata_ready=True, updated=row['updated'],
+                total_files=len(files), offset=offset, files=files[offset:offset+limit])
+
+
 @app.get('/v1/index-status')
 def index_status(uid=Depends(user)):
     from .sync import Synchronizer
