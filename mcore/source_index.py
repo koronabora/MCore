@@ -13,6 +13,7 @@ class SourceIndex:
         self.concurrency = concurrency
         self.preparation_concurrency = min(concurrency,preparation_concurrency)
         self.requested = {}
+        self.providers = getattr(catalog, 'config', {}).get('providers', [])
 
     def schedule(self, releases):
         now = time.time()
@@ -53,10 +54,14 @@ class SourceIndex:
                     # Separate bounded frontiers prevent a large peer-wait queue
                     # from hiding unprepared releases (and vice versa).
                     for ready in (True,False):
-                        for r in db.execute('''SELECT j.*,p.torrent AS prepared_torrent FROM source_index_jobs j
-                            LEFT JOIN source_prepared p ON p.release=j.release WHERE j.completed=0 AND j.due<=?
-                            AND (p.release IS NOT NULL)=? ORDER BY j.due LIMIT ?''',(now,int(ready),max(128,self.concurrency+self.preparation_concurrency) if ready else 128)):
-                            candidates[r['release']]=r
+                        for provider in ([None] if ready or not self.providers else self.providers):
+                            bounds = ' AND j.release>=? AND j.release<?' if provider else ''
+                            params = (now,int(ready),*((provider+':',provider+';') if provider else ()),
+                                      max(128,self.concurrency+self.preparation_concurrency) if ready else 128)
+                            for r in db.execute('''SELECT j.*,p.torrent AS prepared_torrent FROM source_index_jobs j
+                                LEFT JOIN source_prepared p ON p.release=j.release WHERE j.completed=0 AND j.due<=?
+                                AND (p.release IS NOT NULL)=?'''+bounds+' ORDER BY j.due LIMIT ?',params):
+                                candidates[r['release']]=r
                     requested = [rid for rid, value in self.requested.items() if value[0] > now-300]
                     if requested:
                         for row in db.execute('SELECT j.*,p.torrent AS prepared_torrent FROM source_index_jobs j LEFT JOIN source_prepared p ON p.release=j.release WHERE j.completed=0 AND j.due<=? AND j.release IN ('+','.join('?' for _ in requested)+')', (now,*requested)):
@@ -65,10 +70,15 @@ class SourceIndex:
                 def priority(row):
                     requested, seeds = self.requested.get(row['release'], (0, 0))
                     return (requested <= now-300, -seeds if requested > now-300 else 0, row['due'])
+                waiting_providers = {row['release'].split(':',1)[0] for row in rows if not row['prepared_torrent']}
                 for row in sorted(rows, key=priority):
                     if row['release'] in active or row['release'] in preparing:
                         continue
                     if not row['prepared_torrent']:
+                        provider = row['release'].split(':',1)[0]
+                        per_provider = max(1, (self.preparation_concurrency+len(waiting_providers)-1)//max(1,len(waiting_providers)))
+                        if self.providers and sum(rid.split(':',1)[0]==provider for rid in preparing) >= per_provider:
+                            continue
                         if len(preparing)<self.preparation_concurrency and prepared_count+len(preparing)<self.concurrency+self.preparation_concurrency:
                             preparing[row['release']]=asyncio.create_task(self.prepare(dict(row)))
                         continue
@@ -83,7 +93,9 @@ class SourceIndex:
                     from .telemetry import write_snapshot
                     write_snapshot(self.store.path.parent/'source-index-stats.json',
                         dict(updated=now,active=len(active),preparing=len(preparing),prepared_ready=prepared_count,
-                             limit=self.concurrency))
+                             limit=self.concurrency,
+                             preparing_by_provider={p:sum(rid.startswith(p+':') for rid in preparing) for p in self.providers},
+                             active_by_provider={p:sum(rid.startswith(p+':') for rid in active) for p in self.providers}))
                     reported = now
                 if tasks:
                     # Refill each free slot immediately; one slow peer must not hold a batch.

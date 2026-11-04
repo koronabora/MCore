@@ -48,3 +48,25 @@ def test_stored_magnet_bypasses_tracker_preparation(tmp_path):
             assert db.execute('SELECT torrent FROM source_prepared').fetchone()[0]=='hash'
         assert len(called)==1
     asyncio.run(check())
+
+
+def test_large_old_tracker_frontier_does_not_starve_other_provider(tmp_path):
+    async def check():
+        store=Store(tmp_path)
+        with store.connect() as db:
+            db.executemany('INSERT INTO source_index_jobs(release,due) VALUES (?,0)',
+                           [('rutracker:'+str(n),) for n in range(200)])
+            db.execute("INSERT INTO source_index_jobs(release,due) VALUES ('kinozal:1',1)")
+        started=[]; both=asyncio.Event()
+        async def start(rid):
+            started.append(rid)
+            if len(started)==2: both.set()
+            await asyncio.Event().wait()
+        worker=SourceIndex(store,SimpleNamespace(config={'providers':['rutracker','kinozal']}),None,start)
+        task=asyncio.create_task(worker.run())
+        try:
+            await asyncio.wait_for(both.wait(),2)
+            assert {rid.split(':')[0] for rid in started}=={'rutracker','kinozal'}
+        finally:
+            task.cancel(); await asyncio.gather(task,return_exceptions=True)
+    asyncio.run(check())
