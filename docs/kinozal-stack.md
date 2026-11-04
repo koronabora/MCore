@@ -1,8 +1,9 @@
 # Dedicated Kinozal stack: staged migration
 
-The second stack is running, awaiting operator indexer setup. Production MCore
-and monitor routing still use the original Jackett and solver. Do not remove
-Kinozal from the original Jackett until routing is migrated and verified.
+The operator configured `kinozal-magnet` on the second Jackett. Provider routes
+are activated through `[jackett.endpoints.kinozal]`: URL, API key file and solver
+gateway URL. MCore search and independent tracker monitoring use these settings.
+Direct metadata requests use independent admission/cooldowns for each gateway.
 
 | Component | Existing stack | Kinozal stack |
 | --- | --- | --- |
@@ -26,7 +27,13 @@ Operator access:
 then http://127.0.0.1:9118/UI/Dashboard . Add Kinozal (`kinozal-magnet`) and use
 the UI Test action. Solver URL is already set to http://172.18.0.1:8195.
 
-Next stage after operator setup: provider-specific Jackett URL/key routing in
-MCore and monitor, provider-specific direct metadata solver routing and cooldowns,
-download URL compatibility for persisted old links, and second-stack watchdog.
-Verify both providers before asking the operator to remove the old Kinozal entry.
+Old opaque Kinozal download links are treated as expired locally, triggering the
+existing bounded same-release lookup on the new indexer. They are not forwarded
+with old credentials to the new instance. Existing magnets, torrent files and
+catalog inventories remain usable. Downloads and redirects are restricted to the
+configured provider's origin.
+
+The second watchdog timer controls only mcore-flaresolverr-kinozal and has a
+separate restart timestamp. Both gateways retain one-worker admission and backoff.
+Backend validation: 248 tests passed, including independent solver failure
+backoff, per-provider credentials, old-link recovery signaling and origin checks.

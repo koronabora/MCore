@@ -12,6 +12,8 @@ class Jackett:
     def __init__(self, config):
         self.url = config['url'].rstrip('/')
         self.key = Path(config['api_key_file']).read_text().strip()
+        self.endpoints = {provider: (settings['url'].rstrip('/'), Path(settings['api_key_file']).read_text().strip())
+                          for provider, settings in config.get('endpoints', {}).items()}
         self.indexers = config.get('indexers', {'rutracker': 'rutracker', 'kinozal': 'kinozal-magnet'})
         self.client = httpx.AsyncClient(timeout=150, trust_env=False)
         self.search_locks = {}
@@ -45,8 +47,9 @@ class Jackett:
 
     async def _search(self, provider, query):
         tracker_control.check()
-        response = await self.client.get(self.url + '/api/v2.0/indexers/' + self.indexers[provider] + '/results',
-                                         params={'apikey': self.key, 'Query': query, 'Category': '2000,5000'})
+        url, key = self.endpoints.get(provider, (self.url, self.key))
+        response = await self.client.get(url + '/api/v2.0/indexers/' + self.indexers[provider] + '/results',
+                                         params={'apikey': key, 'Query': query, 'Category': '2000,5000'})
         response.raise_for_status()
         data = response.json()
         errors = ' '.join(str(i.get('Error') or '') for i in data.get('Indexers', []))
@@ -75,16 +78,22 @@ class Jackett:
         if url.startswith('magnet:?'):
             return url
         target = httpx.URL(url)
-        origin = httpx.URL(self.url)
-        if (target.scheme, target.host, target.port) != (origin.scheme, origin.host, origin.port):
-            raise ValueError('Download must go through Jackett')
         provider = next((p for p, indexer in self.indexers.items() if '/'+indexer+'/' in target.path), 'unknown')
+        origin = httpx.URL(self.endpoints.get(provider, (self.url, self.key))[0])
+        if (target.scheme, target.host, target.port) != (origin.scheme, origin.host, origin.port):
+            old = httpx.URL(self.url)
+            if provider in self.endpoints and (target.scheme, target.host, target.port) == (old.scheme, old.host, old.port):
+                # Opaque download tokens belong to the old instance. The caller
+                # already recovers expired links with a bounded provider search.
+                response = httpx.Response(410, request=httpx.Request('GET', target))
+                raise httpx.HTTPStatusError('Jackett instance migrated; refresh source', request=response.request, response=response)
+            raise ValueError('Download must go through Jackett')
         tracker_control.check()
         with self.gate.request(provider):
-            return await asyncio.wait_for(self._download(url), 150)
+            return await asyncio.wait_for(self._download(url, origin), 150)
 
-    async def _download(self, url):
-        origin = httpx.URL(self.url)
+    async def _download(self, url, origin=None):
+        origin = origin or httpx.URL(self.url)
         for _ in range(4):
             tracker_control.check()
             if url.startswith('magnet:?'):

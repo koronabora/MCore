@@ -95,6 +95,7 @@ class TrackerChecks:
         if not candidates:
             return
         provider = min(candidates, key=lambda p: self.state.get(p, {}).get('attempted', 0))
+        settings = {**settings, **settings.get('endpoints', {}).get(provider, {})}
         row = self.state.setdefault(provider, {})
         row['attempted'] = now
         try:
@@ -145,6 +146,7 @@ class Collector:
         self.monitor = self.top.Monitor(config, self.top.network_interface(), 300)
         self.config = config
         self.secret_files = [config.get('jackett', {}).get('api_key_file'), '/etc/mcore/telegram-token']
+        self.secret_files.extend(s.get('api_key_file') for s in config.get('jackett', {}).get('endpoints', {}).values())
 
     def sample(self):
         snapshot = self.monitor.sample()

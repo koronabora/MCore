@@ -99,13 +99,19 @@ def parse_detail(provider, html, url):
 
 
 class Metadata:
-    def __init__(self, config):
+    def __init__(self, config, client=None):
         self.url = config.get('flaresolverr_url', 'http://127.0.0.1:8191/v1')
         self.sites = config.get('detail_sites', {'kinozal': 'https://kinozal.me', 'rutracker': 'https://rutracker.org'})
-        self.client = httpx.AsyncClient(timeout=75, trust_env=False)
+        self.client = client if client is not None else httpx.AsyncClient(timeout=75, trust_env=False)
         self.limit = asyncio.Semaphore(1)
         self.retry_at = 0
         self.failures = 0
+        self.routes = {}
+        for provider, settings in config.get('endpoints', {}).items():
+            if settings.get('flaresolverr_url') and settings['flaresolverr_url'] != self.url:
+                child = Metadata({**config, **settings, 'endpoints': {}}, client=self.client)
+                # Share transport ownership; admission/cooldowns stay independent.
+                self.routes[provider] = child
 
     async def detail(self, provider, rid):
         if provider not in self.sites or not str(rid).isdigit():
@@ -114,6 +120,8 @@ class Metadata:
         return parse_detail(provider, await self.html(provider, path), self.sites[provider]+path)
 
     async def html(self, provider, path):
+        if provider in self.routes:
+            return await self.routes[provider].html(provider, path)
         url = self.sites[provider] + path
         async with self.limit:
             tracker_control.check()
