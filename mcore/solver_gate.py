@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 import json
 import logging
 import math
+import os
 import time
 
 import httpx
@@ -18,8 +19,9 @@ log = logging.getLogger(__name__)
 
 
 class SolverGate:
-    def __init__(self, client, clock=time.monotonic, interval=5, backoff=60):
+    def __init__(self, client, clock=time.monotonic, interval=5, backoff=60, upstream='http://127.0.0.1:8191/v1'):
         self.client, self.clock = client, clock
+        self.upstream = upstream
         self.interval, self.backoff = interval, backoff
         self.task = None
         self.next_allowed = 0
@@ -46,7 +48,7 @@ class SolverGate:
     async def solve(self, payload):
         try:
             response = await asyncio.wait_for(
-                self.client.post('http://127.0.0.1:8191/v1', json=payload), timeout=75)
+                self.client.post(self.upstream, json=payload), timeout=75)
             response.raise_for_status()
             data = response.json()
             if not isinstance(data, dict) or data.get('status') != 'ok':
@@ -72,7 +74,7 @@ class SolverGate:
 @asynccontextmanager
 async def lifespan(app):
     async with httpx.AsyncClient(timeout=httpx.Timeout(75, connect=5), trust_env=False) as client:
-        app.state.gate = SolverGate(client)
+        app.state.gate = SolverGate(client, upstream=os.environ.get('SOLVER_UPSTREAM_URL', 'http://127.0.0.1:8191/v1'))
         yield
         task = app.state.gate.task
         if task and not task.done():
