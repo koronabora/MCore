@@ -4,6 +4,7 @@ After=network-online.target mcore-torapi.service
 Wants=network-online.target
 
 [Service]
+LimitNOFILE=65536
 User=mcore
 Group=mcore
 WorkingDirectory=/opt/mcore/app

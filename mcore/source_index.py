@@ -1,6 +1,7 @@
 """Durable metadata-only indexing. No payload is requested by this worker."""
 import asyncio
 import json
+import logging
 import time
 from . import episodes, tracker_control, manifests
 from .jackett_gate import Deferred
@@ -30,6 +31,7 @@ class SourceIndex:
     async def run(self):
         active, preparing = {}, {}
         local_scan = 0
+        reported = 0
         try:
             while True:
                 if tracker_control.paused():
@@ -77,6 +79,12 @@ class SourceIndex:
                     if row['release'] not in active:
                         active[row['release']] = asyncio.create_task(self.index(dict(row)))
                 tasks={**active,**preparing}
+                if now-reported >= 5:
+                    from .telemetry import write_snapshot
+                    write_snapshot(self.store.path.parent/'source-index-stats.json',
+                        dict(updated=now,active=len(active),preparing=len(preparing),prepared_ready=prepared_count,
+                             limit=self.concurrency))
+                    reported = now
                 if tasks:
                     # Refill each free slot immediately; one slow peer must not hold a batch.
                     done, _ = await asyncio.wait(tasks.values(), timeout=1, return_when=asyncio.FIRST_COMPLETED)
@@ -86,6 +94,9 @@ class SourceIndex:
                                 del pool[rid]; task.result()
                 else:
                     await asyncio.sleep(1)
+        except Exception:
+            logging.getLogger(__name__).exception('Source index worker failed')
+            raise
         finally:
             for task in (*active.values(),*preparing.values()):
                 task.cancel()

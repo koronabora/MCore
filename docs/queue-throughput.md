@@ -33,3 +33,16 @@ inventory caching and regular refresh horizons are preserved.
 Validation: 250 backend tests passed before rollout, including concurrent provider
 workers, cancellation, saved-magnet handoff, independent gateway backoff, and
 per-provider credentials/download-origin restrictions.
+
+Live verification exposed an OS-level bottleneck: the service's soft open-file
+limit was 1024, despite its much higher hard limit. At approximately 405 active
+metadata jobs, SQLite failed to open the database and the worker exited. Set
+LimitNOFILE=65536 for MCore; the BitTorrent connection cap remains unchanged.
+SourceIndex now exports source-index-stats.json with active/preparing counts,
+ready handoff count, limit and timestamp, and logs fatal worker exceptions.
+
+Initial post-tuning 120.33s sample: stored inventories increased by 12 (11
+RuTracker, one Kinozal), versus two in the 60.26s baseline. This sample was
+interrupted by the descriptor exhaustion and browser challenge timeouts, so it
+does not establish sustained throughput. The solver backoff correctly remained
+enabled after challenge failures rather than immediately repeating requests.
