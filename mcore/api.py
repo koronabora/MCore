@@ -10,12 +10,14 @@ from urllib.parse import quote
 import httpx
 from fastapi import FastAPI, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse, FileResponse
+from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field
 from .config import load
 from .store import Store
 from .catalog import Catalog
 from .torrents import Torrents, byte_range
 from .inspection import Inspection
+from .remux import Remux, Busy as RemuxBusy
 from . import episodes
 from . import telemetry
 from . import updates
@@ -31,6 +33,7 @@ async def lifespan(app):
     app.state.catalog = Catalog(app.state.store, config)
     app.state.torrents = Torrents(app.state.store, config)
     app.state.inspection = Inspection(app.state.torrents, config['state_dir'])
+    app.state.remux = Remux(app.state.torrents)
     async def index_start(rid):
         return (await start(Start(release=rid), uid='indexer'))['id']
     app.state.source_index = SourceIndex(app.state.store, app.state.catalog, app.state.torrents, index_start)
@@ -39,6 +42,7 @@ async def lifespan(app):
     for task in tasks:
         task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
+    await app.state.remux.close()
     await app.state.inspection.close()
     await app.state.catalog.close()
     app.state.torrents.session.pause()
@@ -288,6 +292,21 @@ async def media_info(key: str, index: int, uid=Depends(user)):
         return await app.state.inspection.metadata(key, index)
     except (ValueError, KeyError, OSError, TimeoutError):
         raise HTTPException(409, 'Media metadata is not yet available')
+
+
+@app.get('/v1/torrents/{key}/files/{index}/remux.mkv')
+async def remux_file(key: str, index: int, position: float = Query(default=0, ge=0, le=604800),
+                     range: str = Header(default=''), uid=Depends(user)):
+    if range:
+        raise HTTPException(416, 'Live remux uses position in seconds, not byte ranges')
+    try:
+        session = await app.state.remux.open(key, index, position)
+    except RemuxBusy:
+        raise HTTPException(429, 'Remux capacity busy', headers={'Retry-After':'5'})
+    except (ValueError, KeyError, OSError, TimeoutError):
+        raise HTTPException(409, 'Standalone source unavailable; disc sources require title/playlist selection')
+    return StreamingResponse(session.chunks(), media_type='video/x-matroska',
+        headers={'Accept-Ranges':'none'}, background=BackgroundTask(session.close))
 
 
 class Position(BaseModel):
