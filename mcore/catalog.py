@@ -13,7 +13,7 @@ from .metadata import Metadata, clean_description
 from .images import ImageCache
 from .identity import compatible, event_key
 from .relocation import moved
-from . import episodes, series_numbering
+from . import episodes, series_numbering, tracker_control
 
 log = logging.getLogger(__name__)
 
@@ -321,6 +321,8 @@ class Catalog:
                     if item:
                         self.put(item)
             return None
+        except tracker_control.TrackerPaused:
+            raise
         except (httpx.HTTPError, ValueError, TypeError):
             log.warning('Provider search unavailable: %s', provider)
             return provider
@@ -470,6 +472,8 @@ class Catalog:
                                         item[field] = parsed[field]
                             item['metadata_at'] = time.time()
                             item['detail_verified'] = True
+                        except tracker_control.TrackerPaused:
+                            raise
                         except (httpx.HTTPError, ValueError, KeyError):
                             item['metadata_at'] = time.time()-86400+900
                         self.put(item)

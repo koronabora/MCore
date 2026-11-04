@@ -20,6 +20,7 @@ from . import episodes
 from . import telemetry
 from . import updates
 from .source_index import SourceIndex
+from .tracker_control import TrackerPaused
 
 
 @asynccontextmanager
@@ -338,6 +339,10 @@ async def start_release(body, metadata_only=False):
         source = await resolve(app.state.catalog, release)
         if not source:
             raise HTTPException(409, detail={'code': 'source_missing', 'message': 'Источник не предоставил torrent или magnet. Выберите другую раздачу.'})
+    except TrackerPaused as error:
+        if metadata_only:
+            raise
+        raise HTTPException(503, detail={'code':'tracker_paused', 'message':'Обращения к трекерам приостановлены администратором.'}) from error
     except (httpx.HTTPError, ValueError, RuntimeError) as error:
         raise HTTPException(502, detail={'code':'tracker_unavailable', 'message':'Трекер временно не отдаёт раздачу. Повторите позже или выберите другую.'})
     try:

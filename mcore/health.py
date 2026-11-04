@@ -9,6 +9,7 @@ import subprocess
 import time
 
 import httpx
+from . import tracker_control
 
 
 def redact_log(value, secrets=()):
@@ -69,6 +70,8 @@ class TrackerChecks:
 
     async def check(self, client, now):
         """One actual Jackett query per tick; defer while the shared solver is busy."""
+        if tracker_control.paused():
+            return
         settings = self.config.get('jackett')
         if not settings:
             return

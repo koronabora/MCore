@@ -4,7 +4,7 @@ import hashlib
 import json
 import time
 import httpx
-from . import archive
+from . import archive, tracker_control
 
 
 class Synchronizer:
@@ -75,6 +75,8 @@ class Synchronizer:
                 'coverage_note': 'Counts cover discovered pages, not a claim that every tracker release is indexed.'}
 
     async def step(self):
+        if tracker_control.paused():
+            return False
         kinds = ('archive', 'detail', 'detail', 'screenshots', 'search')
         job = None
         with self.store.connect() as db:
@@ -137,6 +139,10 @@ class Synchronizer:
                 interval = max(86400,self.catalog.config['sync_seconds']) if job['kind']=='detail' else self.catalog.config['sync_seconds']
                 db.execute("UPDATE sync_jobs SET completed=?,due=?,attempts=0,error='' WHERE id=?", (time.time(), time.time()+interval, job['id']))
         except (ValueError, OSError, TimeoutError, KeyError, RuntimeError, httpx.HTTPError) as error:
+            if isinstance(error, tracker_control.TrackerPaused) or tracker_control.paused():
+                with self.store.connect() as db:
+                    db.execute('UPDATE sync_jobs SET due=? WHERE id=?',(time.time()+1,job['id']))
+                return True
             with self.store.connect() as db:
                 delay = min(86400, 300*2**min(job['attempts'], 9))
                 db.execute('UPDATE sync_jobs SET attempts=attempts+1,error=?,due=? WHERE id=?', (type(error).__name__, time.time()+delay, job['id']))

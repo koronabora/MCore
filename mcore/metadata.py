@@ -6,6 +6,7 @@ from html import unescape
 from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 import httpx
+from . import tracker_control
 
 
 def clean_description(value):
@@ -115,6 +116,7 @@ class Metadata:
     async def html(self, provider, path):
         url = self.sites[provider] + path
         async with self.limit:
+            tracker_control.check()
             if time.monotonic() < self.retry_at:
                 raise ValueError('Tracker detail cooling down')
             try:

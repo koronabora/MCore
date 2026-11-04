@@ -1,7 +1,7 @@
 """Durable metadata-only indexing. No payload is requested by this worker."""
 import asyncio
 import time
-from . import episodes
+from . import episodes, tracker_control
 
 
 class SourceIndex:
@@ -28,6 +28,14 @@ class SourceIndex:
         active = {}
         try:
             while True:
+                if tracker_control.paused():
+                    if active:
+                        done={rid:task for rid,task in active.items() if task.done()}
+                        for rid,task in done.items():
+                            del active[rid]
+                            task.result()
+                    await asyncio.sleep(1)
+                    continue
                 now = time.time()
                 with self.store.connect() as db:
                     candidates = {r['release']: r for r in db.execute('SELECT * FROM source_index_jobs WHERE completed=0 AND due<=? ORDER BY due LIMIT 128', (now,))}
@@ -77,6 +85,10 @@ class SourceIndex:
                 await asyncio.sleep(1)
             raise TimeoutError('Метаданные пока недоступны от пиров')
         except Exception as error:
+            if isinstance(error, tracker_control.TrackerPaused) or tracker_control.paused():
+                with self.store.connect() as db:
+                    db.execute('UPDATE source_index_jobs SET due=? WHERE release=?',(time.time()+1,rid))
+                return
             with self.store.connect() as db:
                 db.execute('UPDATE source_index_jobs SET attempts=attempts+1,due=?,error=? WHERE release=?',
                            (time.time()+min(86400, 300*2**min(job['attempts'],9)), str(error)[:200] or type(error).__name__, rid))

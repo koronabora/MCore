@@ -6,9 +6,13 @@ import libtorrent as lt
 from mcore import api, sources
 from mcore.store import Store
 from mcore.torrents import Torrents
+from mcore import tracker_control
 
 
 def test_evicted_indexed_torrent_starts_without_tracker(tmp_path, monkeypatch):
+    flag=tmp_path/'jackett.pause'
+    flag.touch()
+    monkeypatch.setattr(tracker_control,'PAUSE_FILE',flag)
     async def run():
         data=lt.bencode({b'info':{b'name':b'movie.mkv',b'length':1024,b'piece length':16384,b'pieces':hashlib.sha1(b'x'*1024).digest()}})
         key=str(lt.torrent_info(data).info_hashes().get_best())

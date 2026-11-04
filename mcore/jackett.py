@@ -4,6 +4,7 @@ import asyncio
 import re
 import time
 import httpx
+from . import tracker_control
 
 
 class Jackett:
@@ -17,12 +18,15 @@ class Jackett:
         self.failures = {}
 
     async def search(self, provider, query):
+        tracker_control.check()
         lock = self.search_locks.setdefault(provider, asyncio.Lock())
         if lock.locked() or time.monotonic() < self.retry_at.get(provider, 0):
             raise ValueError('Tracker search busy or cooling down')
         async with lock:
             try:
                 result = await self._search(provider, query)
+            except tracker_control.TrackerPaused:
+                raise
             except (httpx.HTTPError, ValueError):
                 failures = self.failures.get(provider, 0)+1
                 self.failures[provider] = failures
@@ -32,6 +36,7 @@ class Jackett:
             return result
 
     async def _search(self, provider, query):
+        tracker_control.check()
         response = await self.client.get(self.url + '/api/v2.0/indexers/' + self.indexers[provider] + '/results',
                                          params={'apikey': self.key, 'Query': query, 'Category': '2000,5000'})
         response.raise_for_status()
@@ -58,6 +63,7 @@ class Jackett:
     async def download(self, url):
         origin = httpx.URL(self.url)
         for _ in range(4):
+            tracker_control.check()
             if url.startswith('magnet:?'):
                 return url
             target = httpx.URL(url)
