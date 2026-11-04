@@ -51,6 +51,7 @@ def test_tracker_auth_failure_and_success_and_shared_gateway_deferral(tmp_path):
             return httpx.Response(200, json={'Indexers':[{'Error':'Введите код подтверждения secret'}], 'Results':[]})
         return httpx.Response(200, json={'Indexers':[], 'Results':[]})
     checker = TrackerChecks({'providers':['rutracker'], 'jackett':{'api_key_file':str(key), 'url':'http://jackett', 'flaresolverr_url':'http://gate/v1'}}, state)
+    checker.gate.clock = lambda: 1001
     async def run():
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
             await checker.check(client, 1000)
@@ -66,6 +67,7 @@ def test_tracker_auth_failure_and_success_and_shared_gateway_deferral(tmp_path):
             await checker.check(client, 2000)
             assert state['rutracker']['status'] == 'auth'  # no false recovery
             stage['value'] = 'ok'
+            checker.gate.clock = lambda: 2001
             await checker.check(client, 2001)
             assert state['rutracker']['status'] == 'ok'
             assert state['rutracker']['success'] == 2001  # zero results is a valid search

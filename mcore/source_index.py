@@ -2,6 +2,7 @@
 import asyncio
 import time
 from . import episodes, tracker_control
+from .jackett_gate import Deferred
 
 
 class SourceIndex:
@@ -85,9 +86,9 @@ class SourceIndex:
                 await asyncio.sleep(1)
             raise TimeoutError('Метаданные пока недоступны от пиров')
         except Exception as error:
-            if isinstance(error, tracker_control.TrackerPaused) or tracker_control.paused():
+            if isinstance(error, (tracker_control.TrackerPaused, Deferred)) or tracker_control.paused():
                 with self.store.connect() as db:
-                    db.execute('UPDATE source_index_jobs SET due=? WHERE release=?',(time.time()+1,rid))
+                    db.execute('UPDATE source_index_jobs SET due=? WHERE release=?',(time.time()+getattr(error,'seconds',1),rid))
                 return
             with self.store.connect() as db:
                 db.execute('UPDATE source_index_jobs SET attempts=attempts+1,due=?,error=? WHERE release=?',

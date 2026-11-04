@@ -21,7 +21,7 @@ def test_expired_link_recovers_same_release_or_cached_magnet(magnet):
     catalog = SimpleNamespace(jackett=SimpleNamespace(download=download), metadata=None,
                               release=lambda rid: release if rid=='r:1' else None, provider_search=search)
     assert asyncio.run(resolve(catalog, release)) == (magnet or b'new torrent')
-    assert calls == (['old'] if magnet else ['old', 'search', 'new'])
+    assert calls == ([] if magnet else ['old', 'search', 'new'])
 
 
 def test_gateway_failure_is_not_invalid_torrent(monkeypatch):

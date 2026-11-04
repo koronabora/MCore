@@ -6,6 +6,8 @@ async def resolve(catalog, release):
     if not catalog.jackett:
         release = await catalog.detail(release['id']) or release
     async def download(item):
+        if item.get('magnet'):
+            return item['magnet']
         if catalog.jackett and item.get('download'):
             try:
                 return await catalog.jackett.download(item['download'])

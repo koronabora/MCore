@@ -14,6 +14,7 @@ from .images import ImageCache
 from .identity import compatible, event_key
 from .relocation import moved
 from . import episodes, series_numbering, tracker_control
+from .jackett_gate import Deferred
 
 log = logging.getLogger(__name__)
 
@@ -110,7 +111,7 @@ class Catalog:
         self.client = httpx.AsyncClient(base_url=config['torapi_url'], timeout=35, trust_env=False)
         self.limit = asyncio.Semaphore(4)
         self.sync_status = {}
-        self.jackett = Jackett(config['jackett']) if config.get('jackett') else None
+        self.jackett = Jackett(config['jackett'] | ({'state_dir':config['state_dir']} if config.get('state_dir') else {})) if config.get('jackett') else None
         self.metadata = Metadata(config['jackett']) if self.jackett else None
         self.detail_locks = {}
         self.refresh_tasks = set()
@@ -321,7 +322,7 @@ class Catalog:
                     if item:
                         self.put(item)
             return None
-        except tracker_control.TrackerPaused:
+        except (tracker_control.TrackerPaused, Deferred):
             raise
         except (httpx.HTTPError, ValueError, TypeError):
             log.warning('Provider search unavailable: %s', provider)
@@ -472,7 +473,7 @@ class Catalog:
                                         item[field] = parsed[field]
                             item['metadata_at'] = time.time()
                             item['detail_verified'] = True
-                        except tracker_control.TrackerPaused:
+                        except (tracker_control.TrackerPaused, Deferred):
                             raise
                         except (httpx.HTTPError, ValueError, KeyError):
                             item['metadata_at'] = time.time()-86400+900

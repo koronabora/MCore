@@ -10,6 +10,7 @@ import time
 
 import httpx
 from . import tracker_control
+from .jackett_gate import Gate, Deferred, AuthRequired, is_auth
 
 
 def redact_log(value, secrets=()):
@@ -67,6 +68,7 @@ class TrackerChecks:
         self.interval = max(300, interval)
         self.providers = config.get('providers', [])
         self.started = time.time()
+        self.gate = Gate(config.get('state_dir'))
 
     async def check(self, client, now):
         """One actual Jackett query per tick; defer while the shared solver is busy."""
@@ -93,18 +95,24 @@ class TrackerChecks:
                     return
             key = Path(settings['api_key_file']).read_text().strip()
             indexer = settings.get('indexers', {}).get(provider, 'kinozal-magnet' if provider == 'kinozal' else provider)
-            response = await client.get(settings['url'].rstrip('/')+'/api/v2.0/indexers/'+indexer+'/results',
-                                        params={'apikey': key, 'Query': 'Пробуждение силы', 'Category': '2000,5000'}, timeout=80)
-            response.raise_for_status()
-            data = response.json()
-            errors = ' '.join(str(i.get('Error') or '') for i in data.get('Indexers', []))
-            if errors.strip():
-                auth = any(word in errors.lower() for word in ('captcha', 'капч', 'код подтверждения', 'login', 'password', 'authentication', 'unconfigured', 'not configured'))
-                row.update(status='auth' if auth else 'error', message='Нужна авторизация/капча в Jackett' if auth else 'Jackett сообщил об ошибке трекера')
-            elif not isinstance(data.get('Results'), list):
-                row.update(status='error', message='Некорректный ответ Jackett')
-            else:
+            tracker_control.check()
+            with self.gate.request(provider):
+                response = await client.get(settings['url'].rstrip('/')+'/api/v2.0/indexers/'+indexer+'/results',
+                                            params={'apikey': key, 'Query': 'Пробуждение силы', 'Category': '2000,5000'}, timeout=80)
+                response.raise_for_status()
+                data = response.json()
+                errors = ' '.join(str(i.get('Error') or '') for i in data.get('Indexers', []))
+                if is_auth(errors):
+                    raise AuthRequired('Jackett authentication required')
+                if errors.strip() or not isinstance(data.get('Results'), list):
+                    raise ValueError('Jackett indexer unavailable')
                 row.update(status='ok', message='Поиск через Jackett выполнен', results=len(data['Results']), success=now)
+        except (Deferred, tracker_control.TrackerPaused):
+            row['deferred'] = 'Запросы приостановлены или трекер занят'
+            row.setdefault('deferred_since', now)
+            return
+        except AuthRequired:
+            row.update(status='auth', message='Нужна авторизация/капча в Jackett')
         except httpx.HTTPStatusError as error:
             row.update(status='error', message=f'Jackett/шлюз: HTTP {error.response.status_code}')
         except (httpx.HTTPError, OSError, ValueError, TypeError, AttributeError):

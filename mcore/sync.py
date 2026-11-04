@@ -5,6 +5,7 @@ import json
 import time
 import httpx
 from . import archive, tracker_control
+from .jackett_gate import Deferred
 
 
 class Synchronizer:
@@ -139,9 +140,9 @@ class Synchronizer:
                 interval = max(86400,self.catalog.config['sync_seconds']) if job['kind']=='detail' else self.catalog.config['sync_seconds']
                 db.execute("UPDATE sync_jobs SET completed=?,due=?,attempts=0,error='' WHERE id=?", (time.time(), time.time()+interval, job['id']))
         except (ValueError, OSError, TimeoutError, KeyError, RuntimeError, httpx.HTTPError) as error:
-            if isinstance(error, tracker_control.TrackerPaused) or tracker_control.paused():
+            if isinstance(error, (tracker_control.TrackerPaused, Deferred)) or tracker_control.paused():
                 with self.store.connect() as db:
-                    db.execute('UPDATE sync_jobs SET due=? WHERE id=?',(time.time()+1,job['id']))
+                    db.execute('UPDATE sync_jobs SET due=? WHERE id=?',(time.time()+getattr(error,'seconds',1),job['id']))
                 return True
             with self.store.connect() as db:
                 delay = min(86400, 300*2**min(job['attempts'], 9))

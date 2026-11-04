@@ -21,6 +21,7 @@ from . import telemetry
 from . import updates
 from .source_index import SourceIndex
 from .tracker_control import TrackerPaused
+from .jackett_gate import Deferred
 
 
 @asynccontextmanager
@@ -343,6 +344,10 @@ async def start_release(body, metadata_only=False):
         if metadata_only:
             raise
         raise HTTPException(503, detail={'code':'tracker_paused', 'message':'Обращения к трекерам приостановлены администратором.'}) from error
+    except Deferred as error:
+        if metadata_only:
+            raise
+        raise HTTPException(503, detail={'code':'tracker_busy', 'message':'Трекер занят или ожидает повторной авторизации. Повторите позже.'}, headers={'Retry-After':str(error.seconds)}) from error
     except (httpx.HTTPError, ValueError, RuntimeError) as error:
         raise HTTPException(502, detail={'code':'tracker_unavailable', 'message':'Трекер временно не отдаёт раздачу. Повторите позже или выберите другую.'})
     try:

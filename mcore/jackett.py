@@ -5,6 +5,7 @@ import re
 import time
 import httpx
 from . import tracker_control
+from .jackett_gate import Gate, AuthRequired, is_auth
 
 
 class Jackett:
@@ -16,9 +17,14 @@ class Jackett:
         self.search_locks = {}
         self.retry_at = {}
         self.failures = {}
+        self.gate = Gate(config.get('state_dir'), config.get('request_interval', 3))
 
     async def search(self, provider, query):
         tracker_control.check()
+        with self.gate.request(provider):
+            return await asyncio.wait_for(self._guarded_search(provider, query), 150)
+
+    async def _guarded_search(self, provider, query):
         lock = self.search_locks.setdefault(provider, asyncio.Lock())
         if lock.locked() or time.monotonic() < self.retry_at.get(provider, 0):
             raise ValueError('Tracker search busy or cooling down')
@@ -41,7 +47,10 @@ class Jackett:
                                          params={'apikey': self.key, 'Query': query, 'Category': '2000,5000'})
         response.raise_for_status()
         data = response.json()
-        if any(i.get('Error') for i in data.get('Indexers', [])):
+        errors = ' '.join(str(i.get('Error') or '') for i in data.get('Indexers', []))
+        if is_auth(errors):
+            raise AuthRequired('Jackett authentication required')
+        if errors.strip():
             raise ValueError('Jackett indexer unavailable')
         results = []
         for row in data['Results']:
@@ -61,6 +70,18 @@ class Jackett:
         return f'{value / 1024**3:.2f} GiB' if value >= 1024**3 else f'{value / 1024**2:.1f} MiB'
 
     async def download(self, url):
+        if url.startswith('magnet:?'):
+            return url
+        target = httpx.URL(url)
+        origin = httpx.URL(self.url)
+        if (target.scheme, target.host, target.port) != (origin.scheme, origin.host, origin.port):
+            raise ValueError('Download must go through Jackett')
+        provider = next((p for p, indexer in self.indexers.items() if '/'+indexer+'/' in target.path), 'unknown')
+        tracker_control.check()
+        with self.gate.request(provider):
+            return await asyncio.wait_for(self._download(url), 150)
+
+    async def _download(self, url):
         origin = httpx.URL(self.url)
         for _ in range(4):
             tracker_control.check()
@@ -73,7 +94,6 @@ class Jackett:
                 if response.is_redirect:
                     url = str(target.join(response.headers['location']))
                     continue
-                response.raise_for_status()
                 chunks, size = [], 0
                 async for chunk in response.aiter_bytes():
                     size += len(chunk)
@@ -81,7 +101,15 @@ class Jackett:
                         raise ValueError('Torrent metadata too large')
                     chunks.append(chunk)
                 content = b''.join(chunks)
+                if not response.is_success:
+                    if is_auth(content[:32768].decode(errors='replace')):
+                        raise AuthRequired('Jackett authentication required')
+                    response.raise_for_status()
                 if content.startswith(b'magnet:?'):
                     return content.decode().strip()
+                if not content.startswith(b'd'):
+                    if is_auth(content[:32768].decode(errors='replace')):
+                        raise AuthRequired('Jackett authentication required')
+                    raise ValueError('Jackett did not return torrent metadata')
                 return content
         raise ValueError('Too many Jackett redirects')

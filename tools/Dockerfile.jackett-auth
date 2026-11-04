@@ -1,0 +1,5 @@
+FROM lscr.io/linuxserver/jackett@sha256:f4032d1272c1c9ca7f286b40cd1ecd02f3df24e9fe69b36ae4b62c4cfa69541a
+COPY patched/Jackett.Common.dll /app/Jackett/Jackett.Common.dll
+COPY patched/jackett.dll /app/Jackett/jackett.dll
+ENV AUTO_UPDATE=false
+LABEL mcore.auth-patch="2" mcore.jackett-source="21251d5c6005a9c6d91edc7d66f449da48336c64"
