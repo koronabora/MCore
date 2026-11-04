@@ -12,6 +12,7 @@ import time
 import anyio
 
 from .remux import input_format, verified_source
+from . import source_presentation
 
 
 def candidates(manifest, torrent):
@@ -47,10 +48,15 @@ def snapshot(store, releases, uid=None):
     result=[]
     with store.connect() as db:
         for release in releases:
+            if source_presentation.supplemental(release):
+                continue
             for row in db.execute('''SELECT j.*,c.data FROM media_jobs j LEFT JOIN media_catalog c
                 ON c.release=j.release AND c.disc=j.disc AND c.torrent=j.torrent
                 WHERE j.release=? AND j.torrent=? ORDER BY j.root''',(release['id'],release.get('torrent_id',''))):
+                if source_presentation.supplemental(release,row['root']):
+                    continue
                 data=json.loads(row['data']) if row['data'] else dict(titles=[])
+                data=source_presentation.presented(data,row['kind'])
                 if uid:
                     for title in data['titles']:
                         saved=db.execute('SELECT position,completed FROM media_history WHERE user=? AND source=?',(uid,title['source'])).fetchone()
@@ -224,6 +230,7 @@ class MediaSources:
             if old and data['playlist_errors']:
                 known={t['source']:t for t in json.loads(old['data'])['titles']}
                 known.update({t['source']:t for t in data['titles']}); data['titles']=list(known.values())
+            source_presentation.classify(data,job['kind'])
             db.execute('INSERT OR REPLACE INTO media_catalog VALUES (?,?,?,?,?)',
                 (job['release'],job['disc'],key,json.dumps(data),time.time()))
             partial=bool(data['playlist_errors'])

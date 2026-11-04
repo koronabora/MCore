@@ -44,7 +44,9 @@ def test_bluray_native_playlist_seek_and_control_only_inspection(tmp_path,filesy
     async def run():
         await worker.inspect(job)
         assert torrent.reads and all(ext=='.MPLS' for ext,_,_ in torrent.reads)
-        title=media.snapshot(store,[dict(id='r',torrent_id='t')])[0]['titles'][0]
+        assert [t['title'] for t in media.snapshot(store,[dict(id='r',torrent_id='t')])[0]['titles']]==[1]
+        with store.connect() as db:
+            title=json.loads(db.execute('SELECT data FROM media_catalog').fetchone()['data'])['titles'][0]
         assert 7900<=title['duration_ms']<=8100
         assert title['clips'] and title['source'].startswith('bluray:')
         remux=Remux(torrent)

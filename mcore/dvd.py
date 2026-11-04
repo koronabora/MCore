@@ -10,6 +10,7 @@ import time
 import anyio
 
 from .remux import verified_source
+from . import source_presentation
 
 
 def discs(manifest, torrent):
@@ -36,11 +37,16 @@ def snapshot(store, releases, uid=None):
     result=[]
     with store.connect() as db:
         for release in releases:
+            if source_presentation.supplemental(release):
+                continue
             rows=db.execute('''SELECT j.*,c.data FROM dvd_jobs j LEFT JOIN dvd_catalog c
                 ON c.release=j.release AND c.disc=j.disc WHERE j.release=? AND j.torrent=?''',
                 (release['id'],release.get('torrent_id',''))).fetchall()
             for row in rows:
+                if source_presentation.supplemental(release,row['root']):
+                    continue
                 data=json.loads(row['data']) if row['data'] else dict(titles=[])
+                data=source_presentation.presented(data,'dvd')
                 if uid:
                     for title in data['titles']:
                         saved=db.execute('SELECT position,completed FROM dvd_history WHERE user=? AND source=?',(uid,title['source'])).fetchone()
@@ -61,7 +67,7 @@ def parse_titles(raw, disc):
             recommended=number==data.get('longest_track')))
     if not titles:
         raise ValueError('DVD titles unavailable')
-    return dict(titles=titles)
+    return source_presentation.classify(dict(titles=titles),'dvd')
 
 
 class DVDs:

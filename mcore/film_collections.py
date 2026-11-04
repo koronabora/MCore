@@ -2,13 +2,14 @@
 from collections import Counter
 from pathlib import PurePosixPath
 import re
+from . import source_presentation
 
 EXTRA=re.compile(r'(?i)(?:^|[/ ._\-])(sample|trailer|extras?|bonus|featurette|making[ ._-]+of|сэмпл|трейлер|доп(?:олнител[а-я]*)?|бонус[а-я]*)(?:$|[/ ._\-])')
 
 
 def annotate(release, files):
     for file in files:
-        if EXTRA.search(file['name'].replace('\\','/')):
+        if source_presentation.supplemental(release,file['name']):
             file['supplemental']=True
     if release.get('series'):
         return

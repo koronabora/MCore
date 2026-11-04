@@ -11,7 +11,7 @@ from . import media_sources
 from . import film_collections
 
 
-SOURCE_CATALOG_VERSION = 5
+SOURCE_CATALOG_VERSION = 6
 
 
 def identify(name, release):
@@ -166,6 +166,8 @@ def catalog(store, releases, aliases, uid, ignore_derived=False):
         groups[key] = dict(id=key, season=row['season'], number=row['number'], name=f"Серия {row['number']}", external_id=row['external_id'], sources=[], position=0, completed=False, last_watched=key == latest)
         if key in progress: groups[key].update({k: progress[key][k] for k in ('position', 'duration', 'completed')})
     for file in (f for files in manifests.values() for f in files):
+        if file.get('supplemental'):
+            continue
         key = file['episode']
         item = groups.setdefault(key, dict(id=key, season=file['season'], number=file['number'], name=file['name'], sources=[], position=0, completed=False, last_watched=key == latest))
         if file.get('work_kind')=='film':
