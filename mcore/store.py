@@ -9,6 +9,15 @@ def digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+class Connection(sqlite3.Connection):
+    """Commit/rollback and release SQLite caches/descriptors on context exit."""
+    def __exit__(self, *args):
+        try:
+            return super().__exit__(*args)
+        finally:
+            self.close()
+
+
 class Store:
     def __init__(self, directory):
         self.path = Path(directory) / 'mcore.db'
@@ -70,7 +79,7 @@ class Store:
         self.path.chmod(0o600)
 
     def connect(self):
-        db = sqlite3.connect(self.path, timeout=30)
+        db = sqlite3.connect(self.path, timeout=30, factory=Connection)
         db.row_factory = sqlite3.Row
         return db
 

@@ -22,3 +22,59 @@ Pagination census during the run: 549 RuTracker sections have linked offsets
 implying about 14,334 pages at 50 topics/page; ten Kinozal categories imply 935
 pages. Only about 2,685 page URLs had been inserted into the queue at that moment.
 These estimates exclude undiscovered sections and future changes to the trackers.
+
+## Results
+
+The 600-second sampling window completed (601.22s including final reads), with
+61 runtime samples and 11 database snapshots. Local test releases are excluded:
+
+| Provider | New releases | New inventories | Newly visited archive pages |
+| --- | ---: | ---: | ---: |
+| RuTracker | 820 | 77 | 20 |
+| Kinozal | 778 | 4 | 32 |
+| Total | 1598 | 81 | 52 |
+
+Final discovered releases: 147575; stored inventories: 26662; inventory backlog:
+120913. Mean observed rates: 159.8 releases/min, 8.1 inventories/min and 5.2
+archive pages/min. Inventory gain varied from zero to 36 per minute. The seven
+complete minutes after the fairness deployment yielded 1290 releases, 73
+inventories and 40 archive pages; this is not a controlled causal comparison.
+
+Peer worker occupancy: median 2, mean 23.13, maximum 152 against capacity 1024.
+Actual metadata handles: median 4, mean 23.88, maximum 149. On average only 3.02
+handles had peers (maximum 25). No stale-worker samples occurred. The final
+pending queue had only 451 stored magnets (339 RuTracker, 112 Kinozal); none was
+due at that instant. The 470 prepared records mostly awaited retry deadlines.
+471 releases reported peer metadata timeouts. Missing prepared sources, not the
+1024-slot cap, were the primary throughput constraint.
+
+Gateway busy samples: RuTracker 47/61, Kinozal 52/61. RuTracker had failure
+backoff in eight samples (maximum consecutive failures one); Kinozal had none.
+Open descriptors remained 343–989, well below the new 65536 process limit.
+
+## Conditional time estimates
+
+Largest already-linked page offsets imply about 14334 RuTracker pages and 935
+Kinozal pages, but do not include undiscovered sections. Subtracting the final
+1720/105 visited pages and using the individual observed page rates gives about
+105h RuTracker and 4.3h Kinozal. Using post-change rates gives about 82h and 4.4h.
+Thus roughly 80–110h is an initial-discovery planning estimate for the currently
+identified sections, not a guarantee of complete tracker coverage.
+
+For inventories of already discovered releases only, 99702 RuTracker pending at
+7.7/min implies about 216h; 21211 Kinozal pending at 0.4/min implies about 884h.
+Post-change rates imply about 166h/825h respectively. Dividing the total backlog
+by the aggregate 8.1/min gives 249h but hides the Kinozal bottleneck and is not a
+valid completion promise for both independent queues. New discoveries grow the
+backlog, and peerless/blocked releases prevent a guaranteed all-complete deadline.
+
+## Memory follow-up (outside the measured window)
+
+After the fairness restart, RSS increased from approximately 0.8 to 2.4 GiB over
+seven minutes, warranting follow-up. Store.connect returned ordinary sqlite3
+connections: context exit committed/rolled back but did not close the connection.
+Changed the connection subclass to close deterministically after transaction
+exit, releasing SQLite caches/descriptors even while an async task retains its
+local variable. Full backend suite: 252 tests passed, including commit, rollback
+and closed-connection behavior. Do not attribute all observed RSS growth to this
+resource-lifetime issue without the post-deployment memory check.
