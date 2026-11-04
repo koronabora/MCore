@@ -270,3 +270,39 @@ def test_real_local_torrent_transfer_and_http_ranges(client, tmp_path, monkeypat
         assert hashlib.sha256(whole.content).digest() == hashlib.sha256(payload).digest()
     finally:
         seed.pause()
+
+
+def test_selective_dvd_control_read_does_not_download_vobs(client,tmp_path):
+    source=tmp_path/'dvdseed'; source.mkdir()
+    (source/'disc').mkdir()
+    control=b'IFO fixture'+bytes(4085)
+    (source/'disc'/'VIDEO_TS.IFO').write_bytes(control)
+    (source/'disc'/'VTS_01_1.VOB').write_bytes(bytes(range(256))*65536)
+    files=lt.file_storage()
+    files.add_file('disc/VIDEO_TS.IFO',len(control))
+    files.add_file('disc/VTS_01_1.VOB',16*1024*1024)
+    created=lt.create_torrent(files,16384,flags=lt.create_torrent.v1_only); lt.set_piece_hashes(created,str(source))
+    metadata=bytes(lt.bencode(created.generate()))
+    seed=lt.session({'listen_interfaces':f'127.0.0.1:{free_port()}', 'enable_dht':False,
+                     'enable_lsd':False,'enable_upnp':False,'enable_natpmp':False})
+    params=lt.add_torrent_params(); params.ti=lt.torrent_info(metadata); params.save_path=str(source)
+    params.flags|=lt.torrent_flags.seed_mode
+    params.flags&=~(lt.torrent_flags.paused|lt.torrent_flags.auto_managed)
+    seed.add_torrent(params)
+    async def run():
+        manager=app.state.torrents
+        key=await manager.add(metadata,metadata_only=True)
+        handle=manager.handles[key]
+        deadline=time.monotonic()+10
+        while not seed.is_listening() and time.monotonic()<deadline: await asyncio.sleep(.05)
+        handle.connect_peer(('127.0.0.1',seed.listen_port()))
+        async with manager.selective(key,controls=True):
+            data=b''.join([chunk async for chunk in manager.stream(key,0,0,len(control)-1)])
+            assert data==control
+            assert handle.status().total_done<1024*1024
+            assert key in manager.metadata_only
+        assert key not in manager.handles
+    try:
+        client.portal.call(run)
+    finally:
+        seed.pause()

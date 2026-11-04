@@ -93,7 +93,7 @@ def test_metadata_index_does_not_reserve_payload_or_evict_seed(tmp_path, monkeyp
         db.execute('INSERT INTO torrents VALUES (?,?,?,?)', ('metadata', 'magnet:', 2, 0))
     manager = Torrents.__new__(Torrents)
     manager.store=store; manager.config={'cache_bytes': 3*1024*1024}; manager.root=tmp_path; manager.resume=tmp_path
-    manager.metadata_only={'metadata'}; manager.active={}; manager.last_used={}; manager.errors={}; manager.lock=asyncio.Lock()
+    manager.metadata_only={'metadata'}; manager.metadata_readers={}; manager.active={}; manager.last_used={}; manager.errors={}; manager.lock=asyncio.Lock()
     state = {'evicted': False, 'upload_only': False}
     info=SimpleNamespace(total_size=lambda: 2*1024*1024)
     seed=SimpleNamespace(torrent_file=lambda: info, status=lambda: SimpleNamespace(is_seeding=True, paused=False), set_upload_mode=lambda value: None, need_save_resume_data=lambda: False)

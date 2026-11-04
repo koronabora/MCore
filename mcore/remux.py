@@ -28,13 +28,14 @@ def input_format(name):
 
 
 @asynccontextmanager
-async def verified_source(torrents, key, index):
+async def verified_source(torrents, key, index, files=None, max_bytes=None):
     """Seekable loopback input; no sparse-file reads and no public credentials."""
-    size = torrents.file(key, index)[3]
-    if size <= 0:
+    sizes = {i:torrents.file(key, i)[3] for i in (files if files is not None else [index])}
+    if not sizes or any(size <= 0 for size in sizes.values()):
         raise ValueError('Empty source')
     token = '/'+secrets.token_hex(24)
     clients = set()
+    remaining = [max_bytes]
     torrents.active[key] = torrents.active.get(key, 0)+1
     torrents.last_used[key] = time.monotonic()
 
@@ -45,11 +46,15 @@ async def verified_source(torrents, key, index):
             raw = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 5)
             lines = raw.decode('ascii').split('\r\n')
             method, url, _ = lines[0].split(' ')
-            if url != token or method not in ('GET', 'HEAD'):
+            target = index if url == token and files is None else None
+            if files is not None and url.startswith(token+'/') and url[len(token)+1:].isdigit():
+                target = int(url[len(token)+1:])
+            if target not in sizes or method not in ('GET', 'HEAD'):
                 writer.write(b'HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n')
                 await writer.drain()
                 return
             headers = dict(line.lower().split(':', 1) for line in lines[1:] if ':' in line)
+            size = sizes[target]
             try:
                 start, end, code = byte_range(headers.get('range', '').strip(), size)
             except ValueError:
@@ -62,7 +67,11 @@ async def verified_source(torrents, key, index):
             writer.write((response+'\r\n').encode())
             await writer.drain()
             if method == 'GET':
-                async for chunk in torrents.stream(key, index, start, end):
+                async for chunk in torrents.stream(key, target, start, end):
+                    if remaining[0] is not None:
+                        remaining[0] -= len(chunk)
+                        if remaining[0] < 0:
+                            raise ValueError('Inspection byte budget exceeded')
                     writer.write(chunk)
                     await asyncio.wait_for(writer.drain(), 15)
         except (OSError, ValueError, TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
@@ -112,11 +121,29 @@ class Remux:
         try:
             self.torrents.activate(key)
             url = await session.stack.enter_async_context(verified_source(self.torrents, key, index))
+            return await self.launch(session, ['-protocol_whitelist','http,tcp','-f',demuxer], url, position)
+        except BaseException:
+            await session.close()
+            raise
+
+    async def dvd(self, context, title, position):
+        if len(self.sessions) >= self.concurrency:
+            raise Busy('Remux capacity busy')
+        session = Session(self)
+        self.sessions.add(session)
+        try:
+            path = await session.stack.enter_async_context(context)
+            return await self.launch(session, ['-f','dvdvideo','-title',str(title),'-preindex','0','-trim','0'], str(path), position)
+        except BaseException:
+            await session.close()
+            raise
+
+    async def launch(self, session, options, source, position):
             args = ['ffmpeg', '-nostdin', '-hide_banner', '-loglevel', 'error',
-                    '-threads', '1', '-protocol_whitelist', 'http,tcp', '-fflags', '+genpts', '-f', demuxer]
+                    '-threads', '1', '-fflags', '+genpts', *options]
             if position:
                 args += ['-ss', str(position)]
-            args += ['-i', url, '-map', '0:v:0', '-map', '0:a?', '-map', '0:s?',
+            args += ['-i', source, '-map', '0:v:0', '-map', '0:a?', '-map', '0:s?',
                      '-c', 'copy', '-f', 'matroska', '-cluster_time_limit', '1000',
                      '-flush_packets', '1', '-live', '1', 'pipe:1']
             session.process = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE,
@@ -126,9 +153,6 @@ class Remux:
             if not session.first:
                 raise ValueError('Remux input unavailable or incompatible with Matroska')
             return session
-        except BaseException:
-            await session.close()
-            raise
 
     async def close(self):
         with anyio.CancelScope(shield=True):

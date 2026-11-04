@@ -8,6 +8,7 @@ import re
 import shutil
 import time
 import math
+from contextlib import asynccontextmanager
 import libtorrent as lt
 from .network import session_settings, validate_torrent
 from . import manifests
@@ -79,6 +80,7 @@ class Torrents:
         with store.connect() as db:
             self.metadata_only = {r['torrent'] for r in db.execute('SELECT torrent FROM metadata_only_torrents')}
         self.active = {}
+        self.metadata_readers = {}
         self.errors = {}
         self.media_info = {}
         self.last_used = {}
@@ -192,8 +194,56 @@ class Torrents:
     def activate(self, key):
         if key in self.metadata_only:
             self.metadata_only.remove(key)
+            info = self.handles[key].torrent_file()
+            if info:
+                self.handles[key].prioritize_files([4]*info.num_files())
             with self.store.connect() as db:
                 db.execute('DELETE FROM metadata_only_torrents WHERE torrent=?', (key,))
+                db.execute('UPDATE torrents SET size=0 WHERE id=?', (key,))
+
+    @asynccontextmanager
+    async def selective(self, key, controls=False):
+        """Reserve cache space but request only pieces read by DVD navigation."""
+        handle = self.handles[key]
+        info = handle.torrent_file()
+        if info is None:
+            raise ValueError('Torrent metadata unavailable')
+        self.active[key] = self.active.get(key, 0)+1
+        self.last_used[key] = time.monotonic()
+        entered = False
+        try:
+            if key in self.metadata_only:
+                needed = min(info.total_size(), 64*1024*1024) if controls else info.total_size()
+                with self.store.connect() as db:
+                    old = db.execute('SELECT size FROM torrents WHERE id=?',(key,)).fetchone()['size']
+                    total = db.execute('SELECT coalesce(sum(size),0) FROM torrents').fetchone()[0]
+                    if total+max(0,needed-old)>self.config['cache_bytes'] or shutil.disk_usage(self.root).free<1024**3:
+                        raise ValueError('Insufficient torrent cache budget')
+                    db.execute('UPDATE torrents SET size=max(size,?) WHERE id=?',(needed,key))
+                if not self.metadata_readers.get(key):
+                    handle.prioritize_files([0]*info.num_files())
+                    # File-priority changes are applied asynchronously by libtorrent.
+                    # Do not let them overwrite the first explicit piece request.
+                    until=time.monotonic()+5
+                    while any(handle.get_file_priorities()):
+                        if time.monotonic()>until:
+                            raise ValueError('Selective priorities not ready')
+                        await asyncio.sleep(.05)
+                self.metadata_readers[key] = self.metadata_readers.get(key,0)+1
+                entered = True
+                handle.set_upload_mode(False)
+                handle.resume()
+            yield
+        finally:
+            if entered:
+                self.metadata_readers[key] -= 1
+                if not self.metadata_readers[key]:
+                    self.metadata_readers.pop(key,None)
+                    if key in self.metadata_only:
+                        handle.clear_piece_deadlines()
+                        handle.set_upload_mode(True)
+            self.active[key] -= 1
+            self.release_metadata(key)
 
     def release_metadata(self, key):
         if key not in self.metadata_only or self.active.get(key):
@@ -294,6 +344,7 @@ class Torrents:
                 ahead = min(info.num_pieces()-1, (offset+min(end, cursor+8*1024*1024)) // info.piece_length())
                 for upcoming in range(piece, ahead+1):
                     if not handle.have_piece(upcoming):
+                        handle.piece_priority(upcoming,7)
                         handle.set_piece_deadline(upcoming, (upcoming-piece)*50)
                 while not handle.have_piece(piece):
                     if time.monotonic() > deadline:
@@ -398,7 +449,7 @@ class Torrents:
                         sizes = {r['id']: r['size'] for r in rows}
                         for key, handle in self.handles.items():
                             if key in self.metadata_only:
-                                handle.set_upload_mode(True)
+                                handle.set_upload_mode(not bool(self.metadata_readers.get(key)) or shutil.disk_usage(self.root).free < 1024**3)
                                 if handle.need_save_resume_data(): handle.save_resume_data(lt.save_resume_flags_t.save_info_dict)
                                 continue
                             info = handle.torrent_file()

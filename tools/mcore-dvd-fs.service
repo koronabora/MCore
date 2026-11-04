@@ -1,0 +1,16 @@
+[Unit]
+Description=MCore read-only DVD navigation view
+After=network.target
+Before=mcore.service
+
+[Service]
+User=mcore
+Group=mcore
+UMask=0077
+ExecStart=/usr/bin/python3 /opt/mcore/app/mcore/dvd_fs.py /var/lib/mcore/dvd-views /var/lib/mcore/dvd-fs
+ExecStop=/usr/bin/fusermount3 -uz /var/lib/mcore/dvd-fs
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

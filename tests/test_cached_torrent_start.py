@@ -20,7 +20,7 @@ def test_evicted_indexed_torrent_starts_without_tracker(tmp_path, monkeypatch):
         manager.store=Store(tmp_path); manager.resume=tmp_path; manager.root=tmp_path/'cache'
         manager.network={'enable_pex':True}; manager.lock=asyncio.Lock()
         manager.handles={}; manager.metadata_only=set(); manager.last_used={}; manager.active={}; manager.errors={}
-        manager.session=SimpleNamespace(add_torrent=lambda p: SimpleNamespace(torrent_file=lambda: p.ti),remove_torrent=lambda h: None)
+        manager.session=SimpleNamespace(add_torrent=lambda p: SimpleNamespace(torrent_file=lambda: p.ti,prioritize_files=lambda priorities: None),remove_torrent=lambda h: None)
         await manager.add(data,metadata_only=True)
         manager.release_metadata(key)
         assert key not in manager.handles and (tmp_path/(key+'.torrent')).is_file()

@@ -60,6 +60,8 @@ def describe(manifest):
 def save(store, release, torrent, manifest):
     if manifest is None:
         return
+    from .dvd import schedule
+    schedule(store,release,torrent,manifest)
     data = dict(manifest, torrent=torrent, summary=describe(manifest))
     raw = json.dumps(data, ensure_ascii=False, sort_keys=True)
     with store.connect() as db:

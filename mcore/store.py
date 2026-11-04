@@ -39,6 +39,9 @@ class Store:
                 CREATE INDEX IF NOT EXISTS title_movie ON title_links(movie);
                 CREATE TABLE IF NOT EXISTS source_files (release TEXT, file INTEGER, data TEXT, PRIMARY KEY(release,file));
                 CREATE TABLE IF NOT EXISTS torrent_manifests (release TEXT PRIMARY KEY, torrent TEXT NOT NULL, data TEXT NOT NULL, updated REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS dvd_catalog (release TEXT, disc TEXT, torrent TEXT, data TEXT NOT NULL, updated REAL NOT NULL, PRIMARY KEY(release,disc));
+                CREATE TABLE IF NOT EXISTS dvd_jobs (release TEXT, disc TEXT, torrent TEXT, root TEXT, due REAL DEFAULT 0, attempts INTEGER DEFAULT 0, error TEXT DEFAULT '', completed REAL DEFAULT 0, PRIMARY KEY(release,disc));
+                CREATE TABLE IF NOT EXISTS dvd_history (user TEXT, source TEXT, movie TEXT, position INTEGER, duration INTEGER, completed INTEGER, updated REAL, PRIMARY KEY(user,source));
                 CREATE TABLE IF NOT EXISTS metadata_only_torrents (torrent TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS source_index_jobs (release TEXT PRIMARY KEY, due REAL, attempts INTEGER DEFAULT 0, error TEXT DEFAULT '', completed REAL DEFAULT 0);
                 CREATE INDEX IF NOT EXISTS source_index_due ON source_index_jobs(completed,due);
