@@ -1,5 +1,6 @@
 """Durable metadata-only indexing. No payload is requested by this worker."""
 import asyncio
+import json
 import time
 from . import episodes, tracker_control, manifests
 from .jackett_gate import Deferred
@@ -28,6 +29,7 @@ class SourceIndex:
 
     async def run(self):
         active, preparing = {}, {}
+        local_scan = 0
         try:
             while True:
                 if tracker_control.paused():
@@ -39,6 +41,9 @@ class SourceIndex:
                     await asyncio.sleep(1)
                     continue
                 now = time.time()
+                if now-local_scan >= 1 and hasattr(self.torrents, 'add'):
+                    await self.prepare_known(set(active)|set(preparing))
+                    local_scan = now
                 with self.store.connect() as db:
                     prepared_count=db.execute('''SELECT count(*) FROM source_prepared p JOIN source_index_jobs j
                         ON j.release=p.release WHERE j.completed=0 AND j.due<=?''',(now,)).fetchone()[0]
@@ -93,6 +98,35 @@ class SourceIndex:
             else:
                 db.execute('UPDATE source_index_jobs SET attempts=attempts+1,due=?,error=? WHERE release=?',
                     (time.time()+min(86400,300*2**min(job['attempts'],9)),str(error)[:200] or type(error).__name__,job['release']))
+
+    async def prepare_known(self, busy):
+        """Feed saved magnets directly; slow website lookups cannot hide them."""
+        with self.store.connect() as db:
+            ready = db.execute('''SELECT count(*) FROM source_prepared p JOIN source_index_jobs j
+                ON j.release=p.release WHERE j.completed=0 AND j.due<=?''',(time.time(),)).fetchone()[0]
+            capacity = min(32, max(0, self.concurrency-ready))
+            if not capacity: return
+            rows = db.execute('''SELECT j.*,r.data FROM source_index_jobs j
+                JOIN releases r ON r.id=j.release LEFT JOIN source_prepared p ON p.release=j.release
+                WHERE j.completed=0 AND j.due<=? AND p.release IS NULL
+                AND json_extract(r.data,'$.magnet') LIKE 'magnet:%' LIMIT ?''',
+                (time.time(),capacity+len(busy))).fetchall()
+        count = 0
+        for row in rows:
+            if row['release'] in busy: continue
+            key = None
+            try:
+                magnet = json.loads(row['data'])['magnet']
+                key = await self.torrents.add(magnet, metadata_only=True)
+                with self.store.connect() as db:
+                    db.execute('INSERT OR REPLACE INTO source_prepared VALUES (?,?,?)',
+                               (row['release'],key,time.time()))
+            except Exception as error:
+                self.failed(dict(row),error)
+            finally:
+                if key: self.torrents.release_metadata(key)
+            count += 1
+            if count >= capacity: break
 
     async def prepare(self,job):
         """Only this stage may use start/Jackett; existing shared gates still apply."""

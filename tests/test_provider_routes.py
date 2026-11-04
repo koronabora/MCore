@@ -3,6 +3,7 @@ import httpx
 import pytest
 from mcore.jackett import Jackett
 from mcore.metadata import Metadata
+from mcore.jackett_gate import Deferred
 
 
 def test_jackett_routes_credentials_and_expires_old_opaque_links(tmp_path):
@@ -46,7 +47,7 @@ def test_solver_routes_have_independent_backoff():
         async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
             metadata=Metadata(dict(flaresolverr_url='http://localhost:8193/v1',endpoints={
                 'kinozal':{'flaresolverr_url':'http://localhost:8195/v1'}}),client=client)
-            with pytest.raises(httpx.HTTPStatusError):
+            with pytest.raises(Deferred):
                 await metadata.html('rutracker','/')
             assert await metadata.html('kinozal','/')=='kinozal'
             assert calls==[8193,8195]

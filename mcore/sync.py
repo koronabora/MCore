@@ -13,6 +13,8 @@ class Synchronizer:
         self.catalog = catalog
         self.store = catalog.store
         self.turn = 0
+        self.provider_turns = {}
+        self.progress_at = 0
 
     def enqueue(self, db, kind, provider, payload, due=None):
         raw = json.dumps(payload, sort_keys=True)
@@ -77,17 +79,25 @@ class Synchronizer:
                 'file_index': dict(files), 'image_cache': images, 'source_jobs': sources, 'identity_rechecks': rechecks, 'series_rechecks': series_rechecks, 'providers': providers, 'sections': list(sections.values()),
                 'coverage_note': 'Counts cover discovered pages, not a claim that every tracker release is indexed.'}
 
-    async def step(self):
+    async def step(self, only_provider=None):
         if tracker_control.paused():
             return False
-        kinds = ('archive', 'detail', 'detail', 'screenshots', 'search')
+        kinds = ('archive', 'archive', 'detail', 'archive', 'screenshots', 'search')
+        turn = self.provider_turns.get(only_provider, 0) if only_provider else self.turn
         job = None
         with self.store.connect() as db:
             for i in range(len(kinds)):
-                kind = kinds[(self.turn+i)%len(kinds)]
-                job = db.execute('SELECT * FROM sync_jobs WHERE kind=? AND due<=? ORDER BY (completed>0),due LIMIT 1', (kind, time.time())).fetchone()
+                kind = kinds[(turn+i)%len(kinds)]
+                job = db.execute('SELECT * FROM sync_jobs WHERE kind=? AND due<=?'+
+                    (' AND provider=?' if only_provider else '')+' ORDER BY (completed>0),due LIMIT 1',
+                    (kind, time.time(), only_provider) if only_provider else (kind, time.time())).fetchone()
                 if job:
-                    self.turn = (self.turn+i+1)%len(kinds); break
+                    next_turn = (turn+i+1)%len(kinds)
+                    if only_provider:
+                        self.provider_turns[only_provider] = next_turn
+                    else:
+                        self.turn = next_turn
+                    break
         if not job:
             return False
         provider, payload = job['provider'], json.loads(job['payload'])
@@ -152,14 +162,29 @@ class Synchronizer:
                 if job['kind'] == 'detail':
                     db.execute('UPDATE identity_rechecks SET error=? WHERE release=?', (type(error).__name__,payload['release']))
                     db.execute('UPDATE series_rechecks SET error=? WHERE release=?', (type(error).__name__,payload['release']))
-        self.catalog.sync_status = self.progress()
+        if time.monotonic()-self.progress_at >= 10:
+            self.catalog.sync_status = self.progress()
+            self.progress_at = time.monotonic()
         return True
 
     async def run(self):
-        seeded = 0
-        while True:
-            if time.monotonic()-seeded > 300:
-                self.seed(); seeded = time.monotonic()
-            self.catalog.sync_status = self.progress()
-            await self.step()
-            await asyncio.sleep(max(10, self.catalog.config.get('sync_request_delay', 3)))
+        async def worker(provider):
+            while True:
+                worked = await self.step(provider)
+                await asyncio.sleep(.1 if worked else 1)
+        self.seed()
+        tasks = [asyncio.create_task(worker(p)) for p in self.catalog.config['providers']]
+        try:
+            seeded = time.monotonic()
+            while True:
+                for task in tasks:
+                    if task.done(): task.result()
+                if time.monotonic()-seeded > 300:
+                    self.seed(); seeded = time.monotonic()
+                if time.monotonic()-self.progress_at >= 10:
+                    self.catalog.sync_status = self.progress()
+                    self.progress_at = time.monotonic()
+                await asyncio.sleep(1)
+        finally:
+            for task in tasks: task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)

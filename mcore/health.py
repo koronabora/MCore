@@ -68,7 +68,7 @@ class TrackerChecks:
         self.interval = max(300, interval)
         self.providers = config.get('providers', [])
         self.started = time.time()
-        self.gate = Gate(config.get('state_dir'))
+        self.gate = Gate(config.get('state_dir'), config.get('jackett', {}).get('request_interval', 3))
 
     async def check(self, client, now):
         """One actual Jackett query per tick; defer while the shared solver is busy."""

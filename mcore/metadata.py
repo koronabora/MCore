@@ -106,6 +106,7 @@ class Metadata:
         self.limit = asyncio.Semaphore(1)
         self.retry_at = 0
         self.failures = 0
+        self.cooldown = max(0, config.get('solver_cooldown', 5))
         self.routes = {}
         for provider, settings in config.get('endpoints', {}).items():
             if settings.get('flaresolverr_url') and settings['flaresolverr_url'] != self.url:
@@ -126,7 +127,8 @@ class Metadata:
         async with self.limit:
             tracker_control.check()
             if time.monotonic() < self.retry_at:
-                raise ValueError('Tracker detail cooling down')
+                from .jackett_gate import Deferred
+                raise Deferred(self.retry_at-time.monotonic(), 'solver_cooldown')
             try:
                 response = await self.client.post(self.url, json={'cmd': 'request.get', 'url': url, 'maxTimeout': 60000})
                 response.raise_for_status()
@@ -134,6 +136,13 @@ class Metadata:
                 if data.get('status') != 'ok':
                     raise ValueError('Tracker detail unavailable')
             except (httpx.HTTPError, ValueError) as error:
+                if isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 503:
+                    retry = error.response.headers.get('Retry-After', '')
+                    if retry.isdigit():
+                        from .jackett_gate import Deferred
+                        delay = max(1, min(900, int(retry)))
+                        self.retry_at = time.monotonic()+delay
+                        raise Deferred(delay, 'solver_busy') from error
                 self.failures += 1
                 delay = min(900, 60*2**min(self.failures-1, 4))
                 if isinstance(error, httpx.HTTPStatusError):
@@ -143,7 +152,7 @@ class Metadata:
                 self.retry_at = time.monotonic()+delay
                 raise
             self.failures = 0
-            self.retry_at = time.monotonic()+5
+            self.retry_at = time.monotonic()+self.cooldown
         return data['solution']['response']
 
     async def screenshots(self, provider, rid):

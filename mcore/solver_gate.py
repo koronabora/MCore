@@ -74,7 +74,8 @@ class SolverGate:
 @asynccontextmanager
 async def lifespan(app):
     async with httpx.AsyncClient(timeout=httpx.Timeout(75, connect=5), trust_env=False) as client:
-        app.state.gate = SolverGate(client, upstream=os.environ.get('SOLVER_UPSTREAM_URL', 'http://127.0.0.1:8191/v1'))
+        app.state.gate = SolverGate(client, interval=max(0, float(os.environ.get('SOLVER_COOLDOWN', '5'))),
+                                   upstream=os.environ.get('SOLVER_UPSTREAM_URL', 'http://127.0.0.1:8191/v1'))
         yield
         task = app.state.gate.task
         if task and not task.done():
