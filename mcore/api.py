@@ -441,6 +441,8 @@ def history(mid: str, body: Position, uid=Depends(user)):
             raise HTTPException(404, 'Movie not found')
         mapping = db.execute('SELECT * FROM episode_files WHERE torrent=? AND file=?', (body.torrent, body.file)).fetchone()
         episode = body.episode or (mapping['episode'] if mapping else None)
+        if mapping and episode==f'file:{body.torrent}:{body.file}' and mapping['episode'].startswith('collection:'):
+            episode=mapping['episode']  # Older cached cards still identify the same physical file.
         if episode:
             if not mapping or mapping['episode'] != episode or mapping['release'] not in {r['id'] for r in releases}:
                 raise HTTPException(400, 'Episode does not belong to this movie/file')

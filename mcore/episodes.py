@@ -8,9 +8,10 @@ from . import series_numbering
 from . import manifests as torrent_manifests
 from . import dvd
 from . import media_sources
+from . import film_collections
 
 
-SOURCE_CATALOG_VERSION = 4
+SOURCE_CATALOG_VERSION = 5
 
 
 def identify(name, release):
@@ -58,11 +59,15 @@ def identify(name, release):
 def register(store, release, torrent, files):
     if not files:
         return  # A failed/incomplete metadata refresh must not erase a manifest.
+    annotated=[dict(file) for file in files]
+    film_collections.annotate(release,annotated)
     with store.connect() as db:
         db.execute('DELETE FROM source_files WHERE release=?', (release['id'],))
         db.execute('DELETE FROM episode_files WHERE release=?', (release['id'],))
-        for file in files:
+        for file in annotated:
             episode, season, number = identify(file['name'], release)
+            if file.get('work_kind')=='film':
+                episode,season,number=file['episode'],None,file['number']
             if not release.get('series') and not episode:
                 episode = 'movie' if len(files) == 1 else ''
             episode = episode or f"file:{torrent}:{file['index']}"
@@ -145,6 +150,7 @@ def catalog(store, releases, aliases, uid, ignore_derived=False):
     physical = {}
     for rid, files in manifests.items():
         series_numbering.remap(by_release[rid], files)
+        film_collections.annotate(by_release[rid],files)
         for file in files:
             physical[file['torrent'],file['index']] = file['episode']
     # History follows its physical torrent/file, not an ambiguous old season ID.
@@ -162,6 +168,11 @@ def catalog(store, releases, aliases, uid, ignore_derived=False):
     for file in (f for files in manifests.values() for f in files):
         key = file['episode']
         item = groups.setdefault(key, dict(id=key, season=file['season'], number=file['number'], name=file['name'], sources=[], position=0, completed=False, last_watched=key == latest))
+        if file.get('work_kind')=='film':
+            if not item.get('kind') or re.search('[А-Яа-я]',file['work_name']):
+                item.update(name=file['work_name'],kind='film',year=file['work_year'])
+        if file.get('supplemental'):
+            item['supplemental']=True
         item['sources'].append(file)
         item['last_watched'] = key == latest
         if key in progress:
