@@ -34,6 +34,13 @@ class DVDView(Operations):
             data = json.loads((self.mappings/(parts[0]+'.json')).read_text())
         except (OSError, ValueError):
             raise FuseOSError(errno.ENOENT)
+        if data.get('tree'):
+            relative='/'.join(parts[1:])
+            if relative in data['files']:
+                return data,data['files'][relative]
+            if not relative or any(name.startswith(relative+'/') for name in data['files']):
+                return data,None
+            raise FuseOSError(errno.ENOENT)
         if len(parts) == 1 or parts[1:] == ['VIDEO_TS']:
             return data, None
         if len(parts) != 3 or parts[1] != 'VIDEO_TS' or parts[2] not in data['files']:
@@ -52,6 +59,10 @@ class DVDView(Operations):
             raise FuseOSError(errno.ENOTDIR)
         if path == '/':
             return ['.','..',*(p.stem for p in self.mappings.glob('*.json'))]
+        if data.get('tree'):
+            relative='/'.join(path.strip('/').split('/')[1:])
+            prefix=relative+'/' if relative else ''
+            return ['.','..',*sorted({name[len(prefix):].split('/')[0] for name in data['files'] if name.startswith(prefix)})]
         return ['.','..',*(data['files'] if path.endswith('/VIDEO_TS') else ['VIDEO_TS'])]
 
     def open(self, path, flags):

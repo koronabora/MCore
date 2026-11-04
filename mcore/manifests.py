@@ -6,7 +6,7 @@ import re
 import time
 
 PLAYABLE = {'.mkv', '.mp4', '.avi', '.webm', '.mov', '.m4v', '.ts'}
-OTHER_VIDEO = {'.vob', '.m2ts', '.mts', '.mpg', '.mpeg', '.wmv', '.flv', '.rm', '.rmvb', '.ogv', '.3gp', '.mxf', '.divx', '.f4v'}
+OTHER_VIDEO = {'.vob', '.m2ts', '.mts', '.mpg', '.mpeg', '.wmv', '.asf', '.flv', '.rm', '.rmvb', '.ogv', '.3gp', '.mxf', '.divx', '.f4v'}
 IMAGES = {'.iso', '.img', '.mdf', '.nrg', '.bin'}
 
 
@@ -62,6 +62,8 @@ def save(store, release, torrent, manifest):
         return
     from .dvd import schedule
     schedule(store,release,torrent,manifest)
+    from .media_sources import schedule as schedule_media
+    schedule_media(store,release,torrent,manifest)
     data = dict(manifest, torrent=torrent, summary=describe(manifest))
     raw = json.dumps(data, ensure_ascii=False, sort_keys=True)
     with store.connect() as db:

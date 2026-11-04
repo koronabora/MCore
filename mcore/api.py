@@ -19,6 +19,7 @@ from .torrents import Torrents, byte_range
 from .inspection import Inspection
 from .remux import Remux, Busy as RemuxBusy
 from . import dvd
+from . import media_sources
 from . import episodes
 from . import telemetry
 from . import updates
@@ -36,11 +37,13 @@ async def lifespan(app):
     app.state.inspection = Inspection(app.state.torrents, config['state_dir'])
     app.state.remux = Remux(app.state.torrents)
     app.state.dvd = dvd.DVDs(app.state.store, app.state.torrents, config['state_dir'])
+    app.state.media_sources = media_sources.MediaSources(app.state.store, app.state.torrents, config['state_dir'])
     async def index_start(rid):
         return (await start(Start(release=rid), uid='indexer'))['id']
     app.state.source_index = SourceIndex(app.state.store, app.state.catalog, app.state.torrents, index_start)
     tasks = [asyncio.create_task(app.state.catalog.synchronize()), asyncio.create_task(app.state.catalog.images.run()), asyncio.create_task(app.state.torrents.maintain()), asyncio.create_task(app.state.torrents.alerts()), asyncio.create_task(app.state.source_index.run()), asyncio.create_task(telemetry.publish(app.state.torrents, config['state_dir']))]
     tasks.append(asyncio.create_task(app.state.dvd.run()))
+    tasks.append(asyncio.create_task(app.state.media_sources.run()))
     yield
     for task in tasks:
         task.cancel()
@@ -312,14 +315,14 @@ async def dvd_catalog(rid: str, uid=Depends(user)):
     return {'dvd_sources':data}
 
 
-def dvd_title(rid, disc, title):
+def dvd_title(rid, disc, title, kind='dvd'):
     release=app.state.catalog.release(rid)
     if not release:
         raise HTTPException(404,'Release not found')
     with app.state.store.connect() as db:
-        job=db.execute('SELECT * FROM dvd_jobs WHERE release=? AND disc=? AND torrent=?',
+        job=db.execute(f'SELECT * FROM {kind}_jobs WHERE release=? AND disc=? AND torrent=?',
             (rid,disc,release.get('torrent_id',''))).fetchone()
-        cached=db.execute('SELECT data FROM dvd_catalog WHERE release=? AND disc=? AND torrent=?',
+        cached=db.execute(f'SELECT data FROM {kind}_catalog WHERE release=? AND disc=? AND torrent=?',
             (rid,disc,release.get('torrent_id',''))).fetchone()
     item=next((t for t in json.loads(cached['data'])['titles'] if t['title']==title),None) if cached else None
     if not job or not item:
@@ -358,6 +361,49 @@ async def dvd_position(rid: str, disc: str, title: int, body: DVDPosition, uid=D
             (uid,item['source'],release['movie'],0 if body.completed else min(body.position,item['duration_ms']),
              item['duration_ms'],int(body.completed),time.time()))
         # Preserve existing physical-file resume; DVD history has its own stable title identity.
+        db.execute('''INSERT INTO history(user,movie,position,updated) VALUES (?,?,0,?)
+            ON CONFLICT(user,movie) DO UPDATE SET updated=excluded.updated''',(uid,release['movie'],time.time()))
+    return {'ok':True}
+
+
+@app.get('/v1/releases/{rid}/media')
+async def media_catalog(rid: str, uid=Depends(user)):
+    release=app.state.catalog.release(rid)
+    if not release:
+        raise HTTPException(404,'Release not found')
+    app.state.media_sources.requested.add(rid)
+    return {'media_sources':media_sources.snapshot(app.state.store,[release],uid)}
+
+
+@app.get('/v1/releases/{rid}/media/{disc}/{title}/stream.mkv')
+async def media_stream(rid: str, disc: str, title: int, position: float = Query(default=0,ge=0,le=604800),
+                       range: str = Header(default=''), uid=Depends(user)):
+    if range:
+        raise HTTPException(416,'Use time-based seeking')
+    release,job,item=dvd_title(rid,disc,title,'media')
+    if item['duration_ms'] and position*1000>=item['duration_ms']:
+        raise HTTPException(416,'Position beyond title')
+    try:
+        if job['kind']=='bluray':
+            session=await app.state.remux.bluray(app.state.media_sources.view(job),title,position)
+        else:
+            key=await app.state.media_sources.restore(job)
+            session=await app.state.remux.open(key,app.state.media_sources.file_index(key,job),position)
+    except RemuxBusy:
+        raise HTTPException(429,'Remux capacity busy',headers={'Retry-After':'2'})
+    except (ValueError,KeyError,OSError,TimeoutError):
+        raise HTTPException(409,'Source unavailable or incompatible with stream-copy Matroska')
+    return StreamingResponse(session.chunks(),media_type='video/x-matroska',headers={'Accept-Ranges':'none'},
+        background=BackgroundTask(session.close))
+
+
+@app.put('/v1/releases/{rid}/media/{disc}/{title}/history')
+async def media_position(rid: str, disc: str, title: int, body: DVDPosition, uid=Depends(user)):
+    release,job,item=dvd_title(rid,disc,title,'media')
+    with app.state.store.connect() as db:
+        db.execute('INSERT OR REPLACE INTO media_history VALUES (?,?,?,?,?,?,?)',
+            (uid,item['source'],release['movie'],0 if body.completed else min(body.position,item['duration_ms'] or 604800000),
+             item['duration_ms'],int(body.completed),time.time()))
         db.execute('''INSERT INTO history(user,movie,position,updated) VALUES (?,?,0,?)
             ON CONFLICT(user,movie) DO UPDATE SET updated=excluded.updated''',(uid,release['movie'],time.time()))
     return {'ok':True}

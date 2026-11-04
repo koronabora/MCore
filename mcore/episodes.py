@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from . import series_numbering
 from . import manifests as torrent_manifests
 from . import dvd
+from . import media_sources
 
 
 SOURCE_CATALOG_VERSION = 4
@@ -81,6 +82,7 @@ def version(store, releases, aliases, uid):
         revisions = [tuple(r) for r in db.execute(f'SELECT release,revision FROM source_versions WHERE release IN ({marks}) ORDER BY release', ids)]
         history = [tuple(r) for r in db.execute(f'SELECT movie,episode,updated FROM episode_history WHERE user=? AND movie IN ({movies}) ORDER BY movie,episode', (uid,*aliases))]
         history += [tuple(r) for r in db.execute(f'SELECT movie,source,updated FROM dvd_history WHERE user=? AND movie IN ({movies}) ORDER BY movie,source', (uid,*aliases))]
+        history += [tuple(r) for r in db.execute(f'SELECT movie,source,updated FROM media_history WHERE user=? AND movie IN ({movies}) ORDER BY movie,source', (uid,*aliases))]
         totals = [tuple(r) for r in db.execute(f'SELECT * FROM season_metadata WHERE movie IN ({movies}) ORDER BY movie,season', aliases)]
         external = [tuple(r) for r in db.execute(f'SELECT * FROM external_episodes WHERE movie IN ({movies}) ORDER BY movie,episode', aliases)]
     stable = [{k:v for k,v in r.items() if k not in ('seeds','peers','availability_checked_at','checked_at','metadata_at','screenshots_at','search_queries')} for r in sorted(releases,key=lambda r:r['id'])]
@@ -239,6 +241,7 @@ def catalog(store, releases, aliases, uid, ignore_derived=False):
                 indexed_releases=list(manifests), indexing=pending(store, releases),
                 source_manifests=torrent_manifests.summaries(store, releases),
                 dvd_sources=dvd.snapshot(store, releases, uid),
+                media_sources=media_sources.snapshot(store, releases, uid),
                 index_errors={rid: j['error'] for rid, j in jobs.items() if j['error']})
 
 

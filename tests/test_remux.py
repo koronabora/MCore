@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import asynccontextmanager
 import hashlib
 import json
 from pathlib import Path
@@ -28,6 +29,10 @@ class Files:
     def activate(self, key):
         self.activated.append(key)
 
+    @asynccontextmanager
+    async def selective(self, key, controls=False):
+        yield
+
     async def stream(self, key, index, start, end):
         self.reads.append((start,end))
         with self.path.open('rb') as source:
@@ -42,19 +47,24 @@ class Files:
 
 def generate(path, muxer, duration='2'):
     asf = muxer == 'asf'
-    subprocess.run(['ffmpeg','-v','error','-nostdin','-f','lavfi','-i','testsrc2=size=160x120:rate=25',
+    codecs={'flv':('flv','libmp3lame'),'mov':('mpeg4','aac'),'rm':('rv20','ac3'),
+            'ogg':('libtheora','libvorbis'),'3gp':('mpeg4','aac'),'avi':('mpeg4','libmp3lame'),
+            'mxf':('mpeg2video','pcm_s16le')}
+    video,audio=codecs.get(muxer,('wmv2','wmav2') if asf else ('mpeg2video','mp2'))
+    size='720x576' if muxer=='mxf' else '160x120'
+    subprocess.run(['ffmpeg','-v','error','-nostdin','-f','lavfi','-i',f'testsrc2=size={size}:rate=25',
         '-f','lavfi','-i','sine=frequency=440:sample_rate=48000','-t',duration,
-        '-c:v','wmv2' if asf else 'mpeg2video','-threads','1',
-        '-c:a','wmav2' if asf else 'mp2','-f',muxer,str(path)],check=True,timeout=20)
+        '-c:v',video,'-threads','1','-c:a',audio,'-f',muxer,str(path)],check=True,timeout=20)
 
 
 def video_hash(path):
     raw = subprocess.check_output(['ffmpeg','-v','error','-i',str(path),'-map','0:v:0',
-        '-f','rawvideo','-pix_fmt','yuv420p','-threads','1','pipe:1'],timeout=20)
+        '-fps_mode','passthrough','-f','rawvideo','-pix_fmt','yuv420p','-threads','1','pipe:1'],timeout=20)
     return hashlib.sha256(raw).hexdigest()
 
 
-@pytest.mark.parametrize('extension,muxer',[('vob','mpeg'),('mpg','mpeg'),('m2ts','mpegts'),('wmv','asf'),('asf','asf')])
+@pytest.mark.parametrize('extension,muxer',[('vob','mpeg'),('mpg','mpeg'),('m2ts','mpegts'),('wmv','asf'),('asf','asf'),
+    ('flv','flv'),('f4v','mov'),('ogv','ogg'),('3gp','3gp'),('divx','avi'),('mxf','mxf')])
 def test_real_remux_preserves_video_and_audio(tmp_path,extension,muxer):
     source = tmp_path/('input.'+extension)
     generate(source,muxer)
@@ -75,9 +85,19 @@ def test_real_remux_preserves_video_and_audio(tmp_path,extension,muxer):
     def codecs(path):
         data=json.loads(subprocess.check_output(['ffprobe','-v','error','-show_entries','stream=codec_name,codec_type',
             '-of','json',str(path)],timeout=20))
-        return [(s['codec_type'],s['codec_name']) for s in data['streams']]
+        return sorted((s['codec_type'],s['codec_name']) for s in data['streams'])
     assert codecs(source) == codecs(output)
     assert manager.reads
+
+
+def test_incompatible_realvideo_is_rejected_and_session_released(tmp_path):
+    source=tmp_path/'input.rm'; generate(source,'rm')
+    manager=Files(source); remux=Remux(manager)
+    async def run():
+        with pytest.raises(ValueError,match='rv20'):
+            await remux.open('torrent',0)
+        assert not remux.sessions and manager.active['torrent']==0
+    asyncio.run(run())
 
 
 def test_loopback_ranges_and_access(tmp_path):

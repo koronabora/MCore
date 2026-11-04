@@ -9,13 +9,16 @@ from pathlib import PurePosixPath
 import re
 import secrets
 import time
+import sys
 import anyio
 
 from .torrents import byte_range
 
 
 DEMUXERS = {'.vob':'mpeg', '.mpg':'mpeg', '.mpeg':'mpeg',
-            '.m2ts':'mpegts', '.mts':'mpegts', '.wmv':'asf', '.asf':'asf'}
+            '.m2ts':'mpegts', '.mts':'mpegts', '.wmv':'asf', '.asf':'asf',
+            '.flv':'flv', '.f4v':'mov', '.rm':'rm', '.rmvb':'rm', '.ogv':'ogg',
+            '.3gp':'mov', '.mxf':'mxf', '.divx':'avi'}
 
 
 def input_format(name):
@@ -103,6 +106,23 @@ class Busy(Exception):
     pass
 
 
+@asynccontextmanager
+async def bluray_source(path, playlist, position):
+    token=secrets.token_hex(24)
+    process=await asyncio.create_subprocess_exec(sys.executable,'-m','mcore.bluray_input',str(path),str(playlist),token,str(position),
+        stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.DEVNULL)
+    try:
+        port=await asyncio.wait_for(process.stdout.readline(),100)
+        if not port.strip().isdigit():
+            raise ValueError('Blu-ray playlist could not be opened')
+        yield f'http://127.0.0.1:{int(port)}/{token}'
+    finally:
+        with anyio.CancelScope(shield=True):
+            if process.returncode is None:
+                process.kill()
+            await process.wait()
+
+
 class Remux:
     def __init__(self, torrents, concurrency=1):
         self.torrents = torrents
@@ -119,7 +139,7 @@ class Remux:
         session = Session(self)
         self.sessions.add(session)
         try:
-            self.torrents.activate(key)
+            await session.stack.enter_async_context(self.torrents.selective(key))
             url = await session.stack.enter_async_context(verified_source(self.torrents, key, index))
             return await self.launch(session, ['-protocol_whitelist','http,tcp','-f',demuxer], url, position)
         except BaseException:
@@ -138,6 +158,19 @@ class Remux:
             await session.close()
             raise
 
+    async def bluray(self, context, playlist, position):
+        if len(self.sessions) >= self.concurrency:
+            raise Busy('Remux capacity busy')
+        session = Session(self)
+        self.sessions.add(session)
+        try:
+            path = await session.stack.enter_async_context(context)
+            url = await session.stack.enter_async_context(bluray_source(path,playlist,position))
+            return await self.launch(session, ['-protocol_whitelist','http,tcp','-f','mpegts'], url, 0)
+        except BaseException:
+            await session.close()
+            raise
+
     async def launch(self, session, options, source, position):
             args = ['ffmpeg', '-nostdin', '-hide_banner', '-loglevel', 'error',
                     '-threads', '1', '-fflags', '+genpts', *options]
@@ -151,7 +184,8 @@ class Remux:
             session.diagnostics = asyncio.create_task(session.read_errors())
             session.first = await asyncio.wait_for(session.process.stdout.read(65536), 45)
             if not session.first:
-                raise ValueError('Remux input unavailable or incompatible with Matroska')
+                await session.diagnostics
+                raise ValueError('Remux input unavailable or incompatible with Matroska: '+session.error.decode(errors='replace'))
             return session
 
     async def close(self):
