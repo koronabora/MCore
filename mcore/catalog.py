@@ -102,6 +102,7 @@ def normalize(provider, row):
             'peers': number(row.get('Peers', row.get('peers', 0))),
             'availability_checked_at': time.time() if re.search(r'\d', str(row.get('Seeds', row.get('seeds', '')) or '')) or row.get('Seeds', row.get('seeds')) == 0 else 0,
             'magnet': row.get('Magnet') or row.get('magnet') or '',
+            'release_url': ('https://rutracker.org/forum/viewtopic.php?t='+rid if provider=='rutracker' else 'https://kinozal.tv/details.php?id='+rid if provider=='kinozal' else ''),
             'audio': '', 'screenshots': [], 'checked_at': time.time()}
 
 
@@ -200,7 +201,7 @@ class Catalog:
                     item['movie'] = old['movie']
                 item['movie_aliases'] = list(dict.fromkeys(old.get('movie_aliases', []) + [old['movie']]))
                 item['search_queries'] = list(dict.fromkeys(item.get('search_queries', []) + old.get('search_queries', [])))[:16]
-                for field in ('director', 'description', 'poster', 'magnet', 'audio', 'screenshots', 'size'):
+                for field in ('director', 'description', 'poster', 'magnet', 'download', 'release_url', 'audio', 'screenshots', 'size'):
                     item[field] = item.get(field) or old.get(field, '')
                 if item.get('availability_checked_at', 0) < old.get('availability_checked_at', 0):
                     for field in ('seeds', 'peers', 'availability_checked_at'):
@@ -283,6 +284,7 @@ class Catalog:
                 db.execute('INSERT OR IGNORE INTO source_index_jobs(release,due) VALUES (?,?)', (item['id'], time.time()))
                 # Changed torrent identity or contents require a new manifest; counters do not.
                 if prior and any(item.get(k) != old.get(k) for k in ('magnet', 'torrent_id', 'size', 'release_title')):
+                    db.execute('DELETE FROM source_prepared WHERE release=?',(item['id'],))
                     db.execute("UPDATE source_index_jobs SET completed=0,attempts=0,due=?,error='' WHERE release=?", (time.time(), item['id']))
             for alias in aliases:
                 db.execute('INSERT OR IGNORE INTO title_links VALUES (?,?,?,?)', (alias, kind, year, item['movie']))

@@ -49,6 +49,8 @@ class Synchronizer:
             files = db.execute('SELECT count(*) files,count(DISTINCT release) releases FROM source_files').fetchone()
             images = dict(db.execute('SELECT count(*) total,sum(completed>0) completed,sum(completed=0 AND attempts>0) retrying FROM image_jobs').fetchone())
             sources = dict(db.execute('SELECT count(*) total,sum(completed>0) completed,sum(completed=0 AND due<=?) ready,sum(completed=0 AND due>?) waiting,sum(completed=0 AND attempts>0) retrying FROM source_index_jobs', (time.time(),time.time())).fetchone())
+            sources['prepared']=db.execute('SELECT count(*) FROM source_prepared p JOIN source_index_jobs j ON j.release=p.release WHERE j.completed=0').fetchone()[0]
+            sources['needs_source']=sources['total']-(sources['completed'] or 0)-sources['prepared']
             rechecks = dict(db.execute("SELECT count(*) total,sum(checked>=requested) completed,sum(error<>'') retrying FROM identity_rechecks").fetchone())
             series_rechecks = dict(db.execute("SELECT count(*) total,coalesce(sum(checked>=requested),0) completed,coalesce(sum(error<>''),0) retrying FROM series_rechecks").fetchone())
             section_names = {(r['provider'],r['section']):dict(r) for r in db.execute('SELECT * FROM archive_sections')}

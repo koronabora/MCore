@@ -6,6 +6,45 @@ from mcore.store import Store
 from mcore.episodes import identify
 
 
+def test_prepared_stage_survives_restart_and_never_calls_tracker(tmp_path):
+    async def check():
+        store=Store(tmp_path)
+        with store.connect() as db:
+            db.execute("INSERT INTO source_index_jobs(release,due) VALUES ('r',0)")
+            db.execute("INSERT INTO source_prepared VALUES ('r','t',1)")
+        async def forbidden(rid): raise AssertionError('Peer stage called tracker')
+        release=dict(id='r',movie='m',series=False)
+        manager=SimpleNamespace(files=lambda key:[dict(index=0,name='film.mkv',size=1)])
+        worker=SourceIndex(store,SimpleNamespace(release=lambda rid:release),manager,forbidden)
+        await worker.index(dict(release='r',attempts=0,prepared_torrent='t'))
+        with store.connect() as db:
+            assert db.execute('SELECT completed FROM source_index_jobs').fetchone()[0]>0
+            assert db.execute('SELECT count(*) FROM source_prepared').fetchone()[0]==0
+    asyncio.run(check())
+
+
+def test_preparation_continues_while_peer_slots_wait(tmp_path):
+    async def check():
+        store=Store(tmp_path); peers=[]; prepared=[]; enough=asyncio.Event()
+        async def start(rid):
+            prepared.append(rid)
+            return rid
+        class Worker(SourceIndex):
+            async def index(self,job):
+                peers.append(job['release'])
+                if len(peers)==4: enough.set()
+                await asyncio.Event().wait()
+        worker=Worker(store,None,None,start,concurrency=4,preparation_concurrency=1)
+        worker.schedule([dict(id=str(n)) for n in range(8)])
+        task=asyncio.create_task(worker.run())
+        try:
+            await asyncio.wait_for(enough.wait(),3)
+            assert len(peers)==4 and len(prepared)>=4
+        finally:
+            task.cancel(); await asyncio.gather(task,return_exceptions=True)
+    asyncio.run(check())
+
+
 def test_breaking_bad_episode_of_total_does_not_invent_seasons():
     release = dict(series=True, season='2')
     name = "Breaking Bad ~ 2nd season/Breaking.Bad•2nd.season•ep.-06x13~'Peekaboo'.(BDRip).avi"

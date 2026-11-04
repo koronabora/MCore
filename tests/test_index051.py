@@ -9,6 +9,25 @@ from mcore.sync import Synchronizer
 from mcore import episodes, archive
 
 
+def test_archive_retains_magnets_and_refresh_keeps_download_url(tmp_path):
+    async def check():
+        magnet='magnet:?xt=urn:btih:'+'a'*40
+        html=f'<table><tr><td><a class="torTopic" href="viewtopic.php?t=12">Film 2020</a><a href="{magnet}">Magnet</a></td></tr><tr><td><a class="torTopic" href="viewtopic.php?t=1">Other 2021</a></td></tr></table>'
+        rows,_=archive.parse('rutracker',html,'/forum/viewforum.php?f=7')
+        assert rows[0]['Magnet']==magnet and 'Magnet' not in rows[1]
+        store=Store(tmp_path); catalog=Catalog(store,dict(providers=['rutracker'],torapi_url='http://localhost:1',sync_seconds=21600))
+        try:
+            item=normalize('rutracker',rows[0]); item['download']='http://localhost:9117/dl/rutracker/test'
+            catalog.put(item)
+            fresh=normalize('rutracker',dict(Id='12',Title='Film 2020',TitleOrigin='tracker-list'))
+            catalog.put(fresh)
+            saved=catalog.release(item['id'])
+            assert saved['download']==item['download'] and saved['magnet']==magnet
+            assert saved['release_url']=='https://rutracker.org/forum/viewtopic.php?t=12'
+        finally: await catalog.close()
+    asyncio.run(check())
+
+
 def test_catalog_discovery_indexes_unopened_releases_and_search_survives_restart(tmp_path):
     async def check():
         config = {'providers':['kinozal'],'torapi_url':'http://localhost:1','sync_seconds':21600}

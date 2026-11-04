@@ -69,6 +69,15 @@ def parse(provider, html, path):
                 links.update(f'/forum/viewforum.php?f={forum}&start={p}' for p in pages)
     for row in rows:
         row['TitleOrigin'] = 'tracker-list'
+        # Listing HTML may expose magnets directly. Keep them without an extra
+        # topic request; never derive an infohash from the numeric topic ID.
+        rid=str(row['Id'])
+        topic=next((a for a in soup.select('a.torTopic[href]') if parse_qs(urlparse(a['href']).query).get('t')==[rid]),None) if provider=='rutracker' else soup.select_one(f'td.nam a[href="/details.php?id={rid}"]')
+        tr=topic.find_parent('tr') if topic else None
+        if tr:
+            magnet=tr.select_one('a[href^="magnet:?"]')
+            if magnet and re.search(r'xt=urn:btih:(?:[a-fA-F0-9]{40}|[A-Z2-7]{32})(?:&|$)',magnet['href']):
+                row['Magnet']=magnet['href']
     return rows, sorted(links)
 
 
