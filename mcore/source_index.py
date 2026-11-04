@@ -6,7 +6,7 @@ from .jackett_gate import Deferred
 
 
 class SourceIndex:
-    def __init__(self, store, catalog, torrents, start, concurrency=32, preparation_concurrency=2):
+    def __init__(self, store, catalog, torrents, start, concurrency=1024, preparation_concurrency=2):
         self.store, self.catalog, self.torrents, self.start = store, catalog, torrents, start
         self.concurrency = concurrency
         self.preparation_concurrency = min(concurrency,preparation_concurrency)
@@ -48,7 +48,7 @@ class SourceIndex:
                     for ready in (True,False):
                         for r in db.execute('''SELECT j.*,p.torrent AS prepared_torrent FROM source_index_jobs j
                             LEFT JOIN source_prepared p ON p.release=j.release WHERE j.completed=0 AND j.due<=?
-                            AND (p.release IS NOT NULL)=? ORDER BY j.due LIMIT 128''',(now,int(ready))):
+                            AND (p.release IS NOT NULL)=? ORDER BY j.due LIMIT ?''',(now,int(ready),max(128,self.concurrency+self.preparation_concurrency))):
                             candidates[r['release']]=r
                     requested = [rid for rid, value in self.requested.items() if value[0] > now-300]
                     if requested:

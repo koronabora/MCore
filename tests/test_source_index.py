@@ -1,4 +1,5 @@
 import asyncio
+import pytest
 from types import SimpleNamespace
 
 from mcore.source_index import SourceIndex
@@ -23,7 +24,8 @@ def test_prepared_stage_survives_restart_and_never_calls_tracker(tmp_path):
     asyncio.run(check())
 
 
-def test_preparation_continues_while_peer_slots_wait(tmp_path):
+@pytest.mark.parametrize('slots',[4,130])
+def test_preparation_continues_while_peer_slots_wait(tmp_path,slots):
     async def check():
         store=Store(tmp_path); peers=[]; prepared=[]; enough=asyncio.Event()
         async def start(rid):
@@ -32,14 +34,14 @@ def test_preparation_continues_while_peer_slots_wait(tmp_path):
         class Worker(SourceIndex):
             async def index(self,job):
                 peers.append(job['release'])
-                if len(peers)==4: enough.set()
+                if len(peers)==slots: enough.set()
                 await asyncio.Event().wait()
-        worker=Worker(store,None,None,start,concurrency=4,preparation_concurrency=1)
-        worker.schedule([dict(id=str(n)) for n in range(8)])
+        worker=Worker(store,None,None,start,concurrency=slots,preparation_concurrency=1)
+        worker.schedule([dict(id=str(n)) for n in range(slots+4)])
         task=asyncio.create_task(worker.run())
         try:
-            await asyncio.wait_for(enough.wait(),3)
-            assert len(peers)==4 and len(prepared)>=4
+            await asyncio.wait_for(enough.wait(),10)
+            assert len(peers)==slots and len(prepared)>=slots
         finally:
             task.cancel(); await asyncio.gather(task,return_exceptions=True)
     asyncio.run(check())

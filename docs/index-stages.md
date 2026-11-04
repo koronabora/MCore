@@ -6,7 +6,7 @@ path (including shared Jackett admission/backoff and solver gate). No new Jacket
 client, admission database, or HTTP bypass is introduced. Two preparation tasks
 can wait on different providers; shared gates still decide actual admission.
 
-The peer stage has 32 slots, one reserved for requested cards. It uses only a
+The peer stage has 1024 slots, one reserved for requested cards. It uses only a
 prepared torrent identity, cached .torrent bytes or a stored magnet; it does not
 call start/resolve/Jackett. Restart/eviction restores from those local sources.
 Missing metadata backs off without discarding the prepared identity. Preparation
