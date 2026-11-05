@@ -24,6 +24,7 @@ from . import episodes
 from . import telemetry
 from . import updates
 from .source_index import SourceIndex
+from .workers import supervise
 from .tracker_control import TrackerPaused
 from .jackett_gate import Deferred
 
@@ -41,7 +42,8 @@ async def lifespan(app):
     async def index_start(rid):
         return (await start(Start(release=rid), uid='indexer'))['id']
     app.state.source_index = SourceIndex(app.state.store, app.state.catalog, app.state.torrents, index_start)
-    tasks = [asyncio.create_task(app.state.catalog.synchronize()), asyncio.create_task(app.state.catalog.images.run()), asyncio.create_task(app.state.torrents.maintain()), asyncio.create_task(app.state.torrents.alerts()), asyncio.create_task(app.state.source_index.run()), asyncio.create_task(telemetry.publish(app.state.torrents, config['state_dir']))]
+    directory = app.state.store.path.parent
+    tasks = [asyncio.create_task(supervise('catalog', app.state.catalog.synchronize, directory)), asyncio.create_task(app.state.catalog.images.run()), asyncio.create_task(app.state.torrents.maintain()), asyncio.create_task(app.state.torrents.alerts()), asyncio.create_task(supervise('source-index', app.state.source_index.run, directory)), asyncio.create_task(telemetry.publish(app.state.torrents, config['state_dir']))]
     tasks.append(asyncio.create_task(app.state.dvd.run()))
     tasks.append(asyncio.create_task(app.state.media_sources.run()))
     yield

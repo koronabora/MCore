@@ -187,6 +187,12 @@ class Collector:
         if self.monitor.queues.thread:
             self.monitor.queues.thread.join(timeout=3.1)
         snapshot['queues'] = self.monitor.queues.snapshot()
+        snapshot['workers'] = {}
+        for name in ('catalog', 'source-index'):
+            try:
+                snapshot['workers'][name] = read_json(Path(self.config['state_dir']) / ('worker-'+name+'.json'))
+            except (OSError, ValueError):
+                snapshot['workers'][name] = {}
         return snapshot
 
     def close(self):
@@ -200,6 +206,9 @@ def findings(snapshot, settings, now):
         problems['service'] = 'MCore остановлен или служба завершилась с ошибкой'
     if not snapshot.get('api_ok'):
         problems['api'] = 'HTTPS API MCore не отвечает ожидаемым образом'
+    for name, worker in snapshot.get('workers', {}).items():
+        if worker.get('status') != 'running' or now-worker.get('updated', 0) > 90:
+            problems['worker:'+name] = 'Фоновый работник '+name+' не работает или восстанавливается'
     devices = set()
     for row in snapshot.get('volumes', []):
         device = row.get('device', row['path'])
