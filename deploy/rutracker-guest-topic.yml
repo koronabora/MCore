@@ -1,0 +1,38 @@
+---
+id: rutracker-guest-topic
+name: RuTracker.org guest topic
+description: "Credential-free exact topic lookup. Query must be a known numeric RuTracker topic ID, not a title."
+language: ru-RU
+type: public
+encoding: windows-1251
+links:
+  - https://rutracker.org/
+caps:
+  categorymappings:
+    - {id: 1, cat: Movies, desc: "Known movie topic"}
+  modes:
+    search: [q]
+settings: []
+search:
+  paths:
+    - path: forum/viewtopic.php
+  inputs:
+    # A known public topic is used only by Jackett's empty-query setup test.
+    t: "{{ if .Keywords }}{{ .Keywords }}{{ else }}5585538{{ end }}"
+  rows:
+    selector: "body:has(#topic-title):has(a.magnet-link[href^=\"magnet:?\"])"
+  fields:
+    title:
+      selector: "#topic-title"
+    details:
+      selector: "#topic-title"
+      attribute: href
+    magnet:
+      selector: "a.magnet-link[href^=\"magnet:?\"]"
+      attribute: href
+    category:
+      text: 1
+    size:
+      text: 0
+    date:
+      text: now

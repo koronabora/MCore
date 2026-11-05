@@ -87,3 +87,24 @@ def test_search_endpoint_marks_spawned_refresh_as_user_work(tmp_path,monkeypatch
         assert not interactive.get()
     finally:
         api.app.dependency_overrides.pop(api.user,None)
+
+
+def test_guest_metadata_route_keeps_shared_provider_admission(tmp_path):
+    async def check():
+        calls=[]
+        async def response(request):
+            calls.append(request)
+            return httpx.Response(200,json={'status':'ok','solution':{'response':'guest html'}})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as client:
+            metadata=Metadata({'state_dir':str(tmp_path),'request_interval':0,
+                'flaresolverr_url':'http://authenticated/v1',
+                'public_metadata_endpoints':{'rutracker':{'flaresolverr_url':'http://guest/v1'}}},client=client)
+            with Gate(tmp_path,interval=0).request('rutracker'):
+                with pytest.raises(Deferred): await metadata.html('rutracker','/forum/index.php')
+            assert not calls
+            assert await metadata.html('rutracker','/forum/index.php')=='guest html'
+            assert calls[0].url.host=='guest'
+            assert 'cookies' not in __import__('json').loads(calls[0].content)
+            assert await metadata.html('kinozal','/')=='guest html'
+            assert calls[1].url.host=='authenticated'
+    asyncio.run(check())

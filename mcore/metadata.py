@@ -110,9 +110,12 @@ class Metadata:
         self.cooldown = max(0, config.get('solver_cooldown', 5))
         self.gate = Gate(config.get('state_dir'), config.get('request_interval', 3))
         self.routes = {}
-        for provider, settings in config.get('endpoints', {}).items():
+        routes = dict(config.get('endpoints', {}))
+        for provider, settings in config.get('public_metadata_endpoints', {}).items():
+            routes[provider] = {**routes.get(provider, {}), **settings}
+        for provider, settings in routes.items():
             if settings.get('flaresolverr_url') and settings['flaresolverr_url'] != self.url:
-                child = Metadata({**config, **settings, 'endpoints': {}}, client=self.client)
+                child = Metadata({**config, **settings, 'endpoints': {}, 'public_metadata_endpoints': {}}, client=self.client)
                 # Share transport ownership; admission/cooldowns stay independent.
                 self.routes[provider] = child
 

@@ -93,9 +93,11 @@ class Synchronizer:
                 kinds = ('archive', 'archive', 'detail', 'archive', 'archive', 'screenshots', 'archive', 'search')
             for i in range(len(kinds)):
                 kind = kinds[(turn+i)%len(kinds)]
+                guest = self.catalog.config.get('public_catalog_providers', []) if kind == 'search' else []
+                guest_filter = ' AND provider NOT IN ('+','.join('?' for _ in guest)+')' if guest else ''
                 job = db.execute('SELECT * FROM sync_jobs'+(' INDEXED BY sync_provider_frontier' if only_provider else '')+' WHERE kind=? AND due<=?'+
-                    (' AND provider=?' if only_provider else '')+' ORDER BY (completed>0),due LIMIT 1',
-                    (kind, time.time(), only_provider) if only_provider else (kind, time.time())).fetchone()
+                    (' AND provider=?' if only_provider else '')+guest_filter+' ORDER BY (completed>0),due LIMIT 1',
+                    ((kind, time.time(), only_provider) if only_provider else (kind, time.time()))+tuple(guest)).fetchone()
                 if job:
                     next_turn = (turn+i+1)%len(kinds)
                     if only_provider:

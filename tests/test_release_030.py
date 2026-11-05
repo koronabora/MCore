@@ -70,6 +70,21 @@ def test_sync_retry_and_completed_cursor_survive_restart(tmp_path):
     asyncio.run(check())
 
 
+def test_public_catalog_skips_background_account_search_without_claiming_completion(tmp_path):
+    async def check():
+        config={'providers':['rutracker'],'public_catalog_providers':['rutracker'],
+            'torapi_url':'http://localhost:1','sync_seconds':21600}
+        catalog=Catalog(Store(tmp_path),config); sync=Synchronizer(catalog)
+        with catalog.store.connect() as db: sync.enqueue(db,'search','rutracker',{'query':'Film'},0)
+        try:
+            assert not await sync.step('rutracker')
+            assert not await sync.step()
+            with catalog.store.connect() as db:
+                assert db.execute('SELECT completed FROM sync_jobs').fetchone()[0]==0
+        finally: await catalog.close()
+    asyncio.run(check())
+
+
 def test_external_identity_unifies_translations_but_keeps_remakes(tmp_path):
     async def check():
         catalog = Catalog(Store(tmp_path), {'providers': ['kinozal', 'rutracker'], 'torapi_url': 'http://localhost:1'})
