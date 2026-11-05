@@ -6,7 +6,7 @@ import sqlite3
 import time
 import uuid
 import asyncio
-from .priority import interactive, admission_ticket
+from .priority import interactive, admission_ticket, background_lane
 
 
 class Deferred(ValueError):
@@ -42,10 +42,45 @@ class Gate:
             db.execute('''CREATE TABLE IF NOT EXISTS user_waiters (
                 token TEXT PRIMARY KEY, provider TEXT NOT NULL, created REAL NOT NULL, expires REAL NOT NULL)''')
             db.execute('CREATE INDEX IF NOT EXISTS user_waiters_provider ON user_waiters(provider,created)')
+            db.execute('''CREATE TABLE IF NOT EXISTS background_waiters (
+                token TEXT PRIMARY KEY, provider TEXT NOT NULL, lane TEXT NOT NULL,
+                created REAL NOT NULL, expires REAL NOT NULL)''')
+            db.execute('CREATE INDEX IF NOT EXISTS background_waiters_provider ON background_waiters(provider,created)')
+            db.execute('CREATE TABLE IF NOT EXISTS background_turn (provider TEXT PRIMARY KEY, lane TEXT NOT NULL)')
+            db.execute('''CREATE TABLE IF NOT EXISTS background_admissions (
+                provider TEXT NOT NULL, lane TEXT NOT NULL, admitted INTEGER NOT NULL,
+                PRIMARY KEY(provider,lane))''')
+
+    async def background(self, provider, operation):
+        """Wait without a provider lease; only admitted operations consume a turn."""
+        identity = uuid.uuid4().hex
+        with self.db() as db:
+            now = self.clock()
+            db.execute('INSERT INTO background_waiters VALUES (?,?,?,?,?)',
+                       (identity,provider,background_lane.get(),now,now+185))
+        context = admission_ticket.set((provider,identity))
+        try:
+            deadline = time.monotonic()+60
+            while True:
+                admitted = False
+                try:
+                    with self.request(provider):
+                        admitted = True
+                        return await operation()
+                except Deferred as error:
+                    if admitted or error.reason in ('auth','unavailable') or time.monotonic()>=deadline:
+                        raise
+                    await asyncio.sleep(min(error.seconds,1))
+        finally:
+            admission_ticket.reset(context)
+            with self.db() as db:
+                db.execute('DELETE FROM background_waiters WHERE token=?',(identity,))
 
     async def run(self, provider, operation):
-        """Foreground waits for its turn; background yields without holding slots."""
+        """Foreground first; background lanes alternate under shared admission."""
         if not interactive.get():
+            if background_lane.get():
+                return await self.background(provider, operation)
             with self.request(provider):
                 return await operation()
         identity = uuid.uuid4().hex
@@ -105,6 +140,20 @@ class Gate:
                 raise Deferred(3)
             if due > now:
                 raise Deferred(due-now, reason or 'rate_limit')
+            if not interactive.get():
+                # Ignore expired tickets even if cleanup rolls back on deferral.
+                candidate = db.execute('''SELECT token,lane FROM background_waiters
+                    WHERE provider=? AND expires>? ORDER BY
+                    (lane=coalesce((SELECT lane FROM background_turn WHERE provider=?),'')),
+                    created,rowid LIMIT 1''',(provider,now,provider)).fetchone()
+                if candidate and admission_ticket.get() != (provider,candidate[0]):
+                    raise Deferred(1,'background_turn')
+                if candidate:
+                    db.execute('INSERT OR REPLACE INTO background_turn VALUES (?,?)',(provider,candidate[1]))
+                    db.execute('''INSERT INTO background_admissions VALUES (?,?,1)
+                        ON CONFLICT(provider,lane) DO UPDATE SET admitted=admitted+1''',(provider,candidate[1]))
+                    db.execute('DELETE FROM background_waiters WHERE token=?',(candidate[0],))
+            db.execute('DELETE FROM background_waiters WHERE expires<=?',(now,))
             # The caller must bound the whole operation to less than this lease.
             db.execute('UPDATE admission SET owner=?,lease=? WHERE provider=?', (owner, now+180, provider))
         delay, reason, failed = self.interval, '', 0

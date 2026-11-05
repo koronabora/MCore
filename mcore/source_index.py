@@ -5,7 +5,7 @@ import logging
 import time
 from . import episodes, tracker_control, manifests
 from .jackett_gate import Deferred
-from .priority import user_work
+from .priority import user_work, background_work
 
 
 class SourceIndex:
@@ -162,7 +162,8 @@ class SourceIndex:
         """Only this stage may use start/Jackett; existing shared gates still apply."""
         key=None
         try:
-            key=await asyncio.wait_for(self.start(job['release']),timeout=90)
+            with background_work('source'):
+                key=await asyncio.wait_for(self.start(job['release']),timeout=90)
             with self.store.connect() as db:
                 db.execute('INSERT OR REPLACE INTO source_prepared VALUES (?,?,?)',(job['release'],key,time.time()))
         except Exception as error:

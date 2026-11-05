@@ -6,6 +6,7 @@ import time
 import httpx
 from . import archive, tracker_control
 from .jackett_gate import Deferred
+from .priority import background_work
 
 
 class Synchronizer:
@@ -80,6 +81,10 @@ class Synchronizer:
                 'coverage_note': 'Counts cover discovered pages, not a claim that every tracker release is indexed.'}
 
     async def step(self, only_provider=None):
+        with background_work('catalog'):
+            return await self._step(only_provider)
+
+    async def _step(self, only_provider=None):
         if tracker_control.paused():
             return False
         kinds = ('archive', 'detail', 'screenshots', 'search')
