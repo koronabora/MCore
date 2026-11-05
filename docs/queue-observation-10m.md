@@ -110,3 +110,11 @@ Full backend suite: 253 tests passed, including dormant quota accounting.
 Temporary allocation instrumentation was removed and original telemetry code
 restored. Final verification records Pss_Anon and Pss_File separately rather than
 interpreting all RSS growth as retained application objects.
+
+Final uninstrumented check (same PID, 150s after initial startup sample): anonymous
+PSS 796696 -> 826116 KiB (+28.7 MiB); file-backed PSS 38121 -> 554312 KiB
+(+504.1 MiB). Thus approximately 95% of this measured PSS increase was file-backed
+cache. Anonymous memory remained around 778–807 MiB, without the previously
+suspected hundreds-of-MiB-per-minute application heap growth. This short check
+does not prove absence of a slow leak. Worker snapshots stayed fresh; metadata
+tasks continued, and descriptor counts stayed within 36–311 in steady samples.
