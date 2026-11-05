@@ -48,7 +48,9 @@ class SourceIndex:
                     await self.prepare_known(set(active)|set(preparing))
                     local_scan = now
                 with self.store.connect() as db:
-                    prepared_count=db.execute('''SELECT count(*) FROM source_prepared p JOIN source_index_jobs j
+                    backoff_row=db.execute("SELECT value FROM sync_state WHERE key='source-provider-backoff'").fetchone()
+                    source_backoff={p:v for p,v in (json.loads(backoff_row['value']) if backoff_row else {}).items() if v['until']>now}
+                    prepared_count=db.execute('''SELECT count(*) FROM source_prepared p CROSS JOIN source_index_jobs j
                         ON j.release=p.release WHERE j.completed=0 AND j.due<=?''',(now,)).fetchone()[0]
                     candidates = {}
                     # Separate bounded frontiers prevent a large peer-wait queue
@@ -76,6 +78,8 @@ class SourceIndex:
                         continue
                     if not row['prepared_torrent']:
                         provider = row['release'].split(':',1)[0]
+                        if provider in source_backoff:
+                            continue
                         per_provider = max(1, (self.preparation_concurrency+len(waiting_providers)-1)//max(1,len(waiting_providers)))
                         if self.providers and sum(rid.split(':',1)[0]==provider for rid in preparing) >= per_provider:
                             continue
@@ -93,7 +97,8 @@ class SourceIndex:
                     from .telemetry import write_snapshot
                     write_snapshot(self.store.path.parent/'source-index-stats.json',
                         dict(updated=now,active=len(active),preparing=len(preparing),prepared_ready=prepared_count,
-                             limit=self.concurrency,
+                             limit=self.concurrency, source_metrics=getattr(self.catalog,'source_metrics',{}),
+                             source_backoff=source_backoff,
                              preparing_by_provider={p:sum(rid.startswith(p+':') for rid in preparing) for p in self.providers},
                              active_by_provider={p:sum(rid.startswith(p+':') for rid in active) for p in self.providers}))
                     reported = now
@@ -125,7 +130,7 @@ class SourceIndex:
     async def prepare_known(self, busy):
         """Feed saved magnets directly; slow website lookups cannot hide them."""
         with self.store.connect() as db:
-            ready = db.execute('''SELECT count(*) FROM source_prepared p JOIN source_index_jobs j
+            ready = db.execute('''SELECT count(*) FROM source_prepared p CROSS JOIN source_index_jobs j
                 ON j.release=p.release WHERE j.completed=0 AND j.due<=?''',(time.time(),)).fetchone()[0]
             capacity = min(32, max(0, self.concurrency-ready))
             if not capacity: return

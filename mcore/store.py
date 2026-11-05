@@ -63,6 +63,7 @@ class Store:
                 CREATE TABLE IF NOT EXISTS source_versions (release TEXT PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 0);
                 CREATE TABLE IF NOT EXISTS archive_seen (provider TEXT, section TEXT, release TEXT, seen REAL, PRIMARY KEY(provider,section,release));
                 CREATE INDEX IF NOT EXISTS sync_pending ON sync_jobs(kind,completed,due);
+                CREATE INDEX IF NOT EXISTS sync_provider_frontier ON sync_jobs(provider,kind,(completed>0),due);
                 CREATE TABLE IF NOT EXISTS series_rechecks (release TEXT PRIMARY KEY, requested REAL, checked REAL DEFAULT 0, error TEXT DEFAULT '');
                 CREATE TABLE IF NOT EXISTS archive_sections (provider TEXT, section TEXT, path TEXT, title TEXT, series INTEGER DEFAULT 0, updated REAL, PRIMARY KEY(provider,section));
                 CREATE VIRTUAL TABLE IF NOT EXISTS release_search USING fts5(release UNINDEXED, terms, tokenize='unicode61');

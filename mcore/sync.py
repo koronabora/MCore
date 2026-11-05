@@ -82,13 +82,18 @@ class Synchronizer:
     async def step(self, only_provider=None):
         if tracker_control.paused():
             return False
-        kinds = ('archive', 'archive', 'detail', 'archive', 'screenshots', 'search')
+        kinds = ('archive', 'detail', 'screenshots', 'search')
         turn = self.provider_turns.get(only_provider, 0) if only_provider else self.turn
         job = None
         with self.store.connect() as db:
+            first_pass = db.execute("SELECT 1 FROM sync_jobs WHERE kind='archive' AND completed=0 AND due<=?"+
+                (' AND provider=?' if only_provider else '')+' LIMIT 1',
+                (time.time(),only_provider) if only_provider else (time.time(),)).fetchone()
+            if first_pass:
+                kinds = ('archive', 'archive', 'detail', 'archive', 'archive', 'screenshots', 'archive', 'search')
             for i in range(len(kinds)):
                 kind = kinds[(turn+i)%len(kinds)]
-                job = db.execute('SELECT * FROM sync_jobs WHERE kind=? AND due<=?'+
+                job = db.execute('SELECT * FROM sync_jobs'+(' INDEXED BY sync_provider_frontier' if only_provider else '')+' WHERE kind=? AND due<=?'+
                     (' AND provider=?' if only_provider else '')+' ORDER BY (completed>0),due LIMIT 1',
                     (kind, time.time(), only_provider) if only_provider else (kind, time.time())).fetchone()
                 if job:

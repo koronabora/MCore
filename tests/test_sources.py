@@ -64,3 +64,17 @@ def test_failed_login_backs_off_only_affected_provider(tmp_path):
         finally:
             await jackett.client.aclose()
     asyncio.run(run())
+
+
+def test_refresh_does_not_download_same_broken_link_twice():
+    release=dict(id='r:1',provider='r',source_id='1',title='Film',download='broken')
+    calls=[]
+    async def download(url):
+        calls.append(url)
+        httpx.Response(404,request=httpx.Request('GET','http://localhost/broken')).raise_for_status()
+    async def search(*args): calls.append('search')
+    catalog=SimpleNamespace(jackett=SimpleNamespace(download=download),metadata=None,
+        release=lambda rid:release,provider_search=search)
+    assert asyncio.run(resolve(catalog,release))==''
+    assert calls==['broken','search']
+    assert catalog.source_metrics['r']['download']['errors']==1
