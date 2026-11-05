@@ -113,7 +113,7 @@ class Catalog:
         self.limit = asyncio.Semaphore(4)
         self.sync_status = {}
         self.jackett = Jackett(config['jackett'] | ({'state_dir':config['state_dir']} if config.get('state_dir') else {})) if config.get('jackett') else None
-        self.metadata = Metadata(config['jackett']) if self.jackett else None
+        self.metadata = Metadata(config['jackett'] | ({'state_dir':config['state_dir']} if config.get('state_dir') else {})) if self.jackett else None
         self.detail_locks = {}
         self.refresh_tasks = set()
         self.movie_refresh = {}
@@ -415,7 +415,7 @@ class Catalog:
 
     def refresh_search(self, query):
         async def refresh():
-            await asyncio.gather(*(asyncio.wait_for(self.provider_search(p,query),25) for p in self.config['providers']), return_exceptions=True)
+            await asyncio.gather(*(asyncio.wait_for(self.provider_search(p,query),180) for p in self.config['providers']), return_exceptions=True)
         self.background(query,self.search_refresh,refresh)
 
     @staticmethod

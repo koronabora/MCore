@@ -5,6 +5,8 @@ from pathlib import Path
 import sqlite3
 import time
 import uuid
+import asyncio
+from .priority import interactive, admission_ticket
 
 
 class Deferred(ValueError):
@@ -37,6 +39,34 @@ class Gate:
             db.execute('''CREATE TABLE IF NOT EXISTS observations (
                 provider TEXT PRIMARY KEY, checked REAL NOT NULL, status TEXT NOT NULL,
                 results INTEGER)''')
+            db.execute('''CREATE TABLE IF NOT EXISTS user_waiters (
+                token TEXT PRIMARY KEY, provider TEXT NOT NULL, created REAL NOT NULL, expires REAL NOT NULL)''')
+            db.execute('CREATE INDEX IF NOT EXISTS user_waiters_provider ON user_waiters(provider,created)')
+
+    async def run(self, provider, operation):
+        """Foreground waits for its turn; background yields without holding slots."""
+        if not interactive.get():
+            with self.request(provider):
+                return await operation()
+        identity = uuid.uuid4().hex
+        with self.db() as db:
+            now = self.clock()
+            db.execute('INSERT INTO user_waiters VALUES (?,?,?,?)', (identity,provider,now,now+185))
+        context = admission_ticket.set((provider, identity))
+        try:
+            async with asyncio.timeout(180):
+                while True:
+                    try:
+                        with self.request(provider):
+                            return await operation()
+                    except Deferred as error:
+                        if error.reason in ('auth', 'unavailable') or error.seconds > 10:
+                            raise
+                        await asyncio.sleep(min(error.seconds, 1))
+        finally:
+            admission_ticket.reset(context)
+            with self.db() as db:
+                db.execute('DELETE FROM user_waiters WHERE token=?', (identity,))
 
     def observe(self, provider, status, results=None):
         with self.db() as db:
@@ -64,6 +94,10 @@ class Gate:
         now, owner = self.clock(), uuid.uuid4().hex
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
+            db.execute('DELETE FROM user_waiters WHERE expires<=?', (now,))
+            first = db.execute('SELECT token FROM user_waiters WHERE provider=? ORDER BY created,rowid LIMIT 1', (provider,)).fetchone()
+            if first and admission_ticket.get() != (provider,first[0]):
+                raise Deferred(1, 'user_priority')
             db.execute('INSERT OR IGNORE INTO admission(provider) VALUES (?)', (provider,))
             due, failures, reason, active, lease = db.execute(
                 'SELECT due,failures,reason,owner,lease FROM admission WHERE provider=?', (provider,)).fetchone()

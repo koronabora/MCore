@@ -23,10 +23,11 @@ class Jackett:
 
     async def search(self, provider, query):
         tracker_control.check()
-        with self.gate.request(provider):
+        async def operation():
             result = await asyncio.wait_for(self._guarded_search(provider, query), 150)
             self.gate.observe(provider, 'ok', len(result))
             return result
+        return await self.gate.run(provider, operation)
 
     async def _guarded_search(self, provider, query):
         lock = self.search_locks.setdefault(provider, asyncio.Lock())
@@ -89,8 +90,7 @@ class Jackett:
                 raise httpx.HTTPStatusError('Jackett instance migrated; refresh source', request=response.request, response=response)
             raise ValueError('Download must go through Jackett')
         tracker_control.check()
-        with self.gate.request(provider):
-            return await asyncio.wait_for(self._download(url, origin), 150)
+        return await self.gate.run(provider, lambda: asyncio.wait_for(self._download(url, origin), 150))
 
     async def _download(self, url, origin=None):
         origin = origin or httpx.URL(self.url)

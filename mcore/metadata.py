@@ -7,6 +7,7 @@ from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 import httpx
 from . import tracker_control
+from .jackett_gate import Gate
 
 
 def clean_description(value):
@@ -107,6 +108,7 @@ class Metadata:
         self.retry_at = 0
         self.failures = 0
         self.cooldown = max(0, config.get('solver_cooldown', 5))
+        self.gate = Gate(config.get('state_dir'), config.get('request_interval', 3))
         self.routes = {}
         for provider, settings in config.get('endpoints', {}).items():
             if settings.get('flaresolverr_url') and settings['flaresolverr_url'] != self.url:
@@ -123,6 +125,9 @@ class Metadata:
     async def html(self, provider, path):
         if provider in self.routes:
             return await self.routes[provider].html(provider, path)
+        return await self.gate.run(provider, lambda: self._html(provider, path))
+
+    async def _html(self, provider, path):
         url = self.sites[provider] + path
         async with self.limit:
             tracker_control.check()

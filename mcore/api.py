@@ -25,6 +25,7 @@ from . import telemetry
 from . import updates
 from .source_index import SourceIndex
 from .workers import supervise
+from .priority import user_work
 from .tracker_control import TrackerPaused
 from .jackett_gate import Deferred
 
@@ -58,6 +59,14 @@ async def lifespan(app):
 
 app = FastAPI(title='MCore', version='0.5.1', docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 attempts = defaultdict(deque)
+
+
+@app.middleware('http')
+async def user_priority(request: Request, call_next):
+    path = request.url.path
+    foreground = path == '/v1/search' or path.startswith('/v1/movies/') or (path == '/v1/torrents' and request.method == 'POST')
+    with user_work(foreground):
+        return await call_next(request)
 
 
 @app.middleware('http')

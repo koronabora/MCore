@@ -10,6 +10,7 @@ from mcore.images import ImageCache
 from mcore.store import Store
 from mcore import episodes
 from mcore.metadata import parse_detail
+from mcore import manifests
 
 
 def test_rutracker_lazy_images_are_indexed_without_browser_loading_them():
@@ -26,6 +27,40 @@ def picture(size=(300, 450)):
     out = BytesIO()
     Image.new('RGB', size, 'blue').save(out, format='PNG')
     return out.getvalue(), 'image/png'
+
+
+def test_unindexed_search_card_enriches_with_second_release_without_losing_first(tmp_path):
+    async def check():
+        store=Store(tmp_path)
+        catalog=Catalog(store,{'providers':['rutracker','kinozal'],'torapi_url':'http://localhost:1'})
+        try:
+            first=normalize('rutracker',{'Id':'101','Title':'Example Film (2024) WEB-DL 1080p','Seeds':5})
+            catalog.put(first)
+            mid=catalog.release(first['id'])['movie']
+            initial=catalog.movie_snapshot(mid)
+            assert [r['id'] for r in initial['releases']]==[first['id']]
+            with store.connect() as db:
+                assert db.execute('SELECT count(*) FROM torrent_manifests').fetchone()[0]==0
+                db.execute('INSERT INTO history(user,movie,position,updated,torrent,file) VALUES (?,?,?,?,?,?)',
+                    ('u',mid,42,1,'first-hash',0))
+            files=[{'index':0,'name':'Example Film.mkv','size':100}]
+            manifests.save(store,first['id'],'first-hash',{'files':files})
+            episodes.register(store,catalog.release(first['id']),'first-hash',files)
+            second=normalize('kinozal',{'Id':'202','Title':'Example Film (2024) WEB-DL 720p','Seeds':8})
+            catalog.put(second)
+            updated=catalog.movie_snapshot(mid)
+            assert {r['id'] for r in updated['releases']}=={first['id'],second['id']}
+            assert catalog.release(first['id'])['movie']==mid
+            assert len(manifests.summaries(store,catalog.movie_releases(mid)))==1
+            manifests.save(store,second['id'],'second-hash',{'files':files})
+            episodes.register(store,catalog.release(second['id']),'second-hash',files)
+            assert len(manifests.summaries(store,catalog.movie_releases(mid)))==2
+            with store.connect() as db:
+                assert tuple(db.execute('SELECT position,torrent,file FROM history WHERE user=? AND movie=?',('u',mid)).fetchone())==(42,'first-hash',0)
+                assert db.execute('SELECT count(*) FROM source_files WHERE release=?',(first['id'],)).fetchone()[0]==1
+        finally:
+            await catalog.close()
+    asyncio.run(check())
 
 
 def test_media_survives_restart_and_cold_clients_need_no_external_network(tmp_path):

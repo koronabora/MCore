@@ -5,6 +5,7 @@ import logging
 import time
 from . import episodes, tracker_control, manifests
 from .jackett_gate import Deferred
+from .priority import user_work
 
 
 class SourceIndex:
@@ -84,7 +85,8 @@ class SourceIndex:
                         if self.providers and sum(rid.split(':',1)[0]==provider for rid in preparing) >= per_provider:
                             continue
                         if len(preparing)<self.preparation_concurrency and prepared_count+len(preparing)<self.concurrency+self.preparation_concurrency:
-                            preparing[row['release']]=asyncio.create_task(self.prepare(dict(row)))
+                            with user_work(self.requested.get(row['release'], (0, 0))[0] > now-300):
+                                preparing[row['release']]=asyncio.create_task(self.prepare(dict(row)))
                         continue
                     foreground = self.requested.get(row['release'], (0, 0))[0] > now-300
                     slots = self.concurrency if foreground else max(1, self.concurrency-1)
