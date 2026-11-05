@@ -17,6 +17,15 @@ log = logging.getLogger(__name__)
 VIDEO = manifests.PLAYABLE
 
 
+def cache_accounting(db, handles):
+    # Dormant payload still consumes quota, but only live handles can be evicted
+    # or activated. Never materialize every historical magnet on each tick.
+    reserved = db.execute('SELECT coalesce(sum(size),0) FROM torrents').fetchone()[0]
+    rows = db.execute('SELECT id,size FROM torrents WHERE id IN (SELECT value FROM json_each(?)) ORDER BY added',
+                      (json.dumps(list(handles)),)).fetchall()
+    return reserved, rows
+
+
 def cache_path(config):
     marker = Path(config['state_dir']) / 'cache-location.json'
     desired = Path(config['cache_dir']).resolve()
@@ -428,11 +437,15 @@ class Torrents:
             try:
                 async with self.lock:
                     with self.store.connect() as db:
-                        rows = db.execute('SELECT * FROM torrents ORDER BY added').fetchall()
-                        reserved = sum(row['size'] for row in rows)
-                        requested = sum(h.torrent_file().total_size() for key, h in self.handles.items()
-                                        if key not in self.metadata_only and h.torrent_file() and not next((r['size'] for r in rows if r['id']==key), 0)
-                                        and h.torrent_file().total_size() <= self.config['cache_bytes'])
+                        reserved, rows = cache_accounting(db, self.handles)
+                        sizes = {r['id']: r['size'] for r in rows}
+                        requested = 0
+                        for key, handle in self.handles.items():
+                            if key in self.metadata_only or sizes.get(key):
+                                continue
+                            info = handle.torrent_file()
+                            if info and info.total_size() <= self.config['cache_bytes']:
+                                requested += info.total_size()
                         for row in rows:
                             if reserved + requested <= self.config['cache_bytes']:
                                 break
@@ -446,7 +459,6 @@ class Torrents:
                                 (self.resume / (key+'.resume')).unlink(missing_ok=True)
                                 # Retain the small manifest so an evicted source can be reopened without peers.
                                 reserved -= row['size']
-                        sizes = {r['id']: r['size'] for r in rows}
                         for key, handle in self.handles.items():
                             if key in self.metadata_only:
                                 handle.set_upload_mode(not bool(self.metadata_readers.get(key)) or shutil.disk_usage(self.root).free < 1024**3)

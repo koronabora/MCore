@@ -78,3 +78,35 @@ exit, releasing SQLite caches/descriptors even while an async task retains its
 local variable. Full backend suite: 252 tests passed, including commit, rollback
 and closed-connection behavior. Do not attribute all observed RSS growth to this
 resource-lifetime issue without the post-deployment memory check.
+
+The first post-fix check confirmed fewer open descriptors (40–198 in its steady
+samples), but RSS still rose from 844104 to 1242636 KiB over 150 seconds. SQLite
+lifetime cleanup did not resolve all memory growth. A bounded in-process
+allocation probe is being used to distinguish retained Python allocations from
+native allocator growth; it must be removed after diagnosis.
+
+### Allocation diagnosis and correction of the RSS interpretation
+
+The bounded probe measured only about 22–26 MB of traced live Python allocations
+while RSS rose by roughly 500 MB. glibc reported approximately 60–66 MB in use
+and 704–707 MB free inside its arenas. A diagnostic malloc_trim reduced RSS from
+888300 to 218104 KiB, demonstrating retained free startup heap, but not explaining
+all subsequent RSS growth. Changing arena/mmap/trim tunables did not stabilize
+total RSS and that experiment was reverted.
+
+Detailed smaps inspection subsequently identified approximately 895 MiB of
+resident mapped MKV/AVI pages, versus a roughly 678 MiB process heap. Thus much
+of the rising RSS was file-backed libtorrent payload cache, reclaimable by the
+OS; aggregate RSS alone had been too broad a signal to call this a leak. No
+payload cache was purged and no user downloads were removed.
+
+The allocation profile also exposed avoidable repeated Python materialization
+of roughly 28,000 historical torrent rows in the five-second maintenance loop.
+Cache accounting now computes the full reserved-byte total in SQLite and loads
+only id/size rows for live handles, preserving dormant payload quota and eviction
+order. It avoids loading historical magnet strings and repeated linear lookups.
+Full backend suite: 253 tests passed, including dormant quota accounting.
+
+Temporary allocation instrumentation was removed and original telemetry code
+restored. Final verification records Pss_Anon and Pss_File separately rather than
+interpreting all RSS growth as retained application objects.
