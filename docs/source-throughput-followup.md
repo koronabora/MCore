@@ -61,8 +61,36 @@ Deployment backup including online SQLite snapshot:
 
 ## Verification
 
-A fresh ten-minute production observation was started after worker startup;
-results are recorded after completion. Full discovery and full inventories remain
-separate metrics. Kinozal's 935 discovered pages have all been visited at least
-once, but that is not proof that every video section/release is known, and failed
-refreshes are still tracked.
+A fresh ten-minute production observation completed after worker startup, without
+deployment/restarts inside the window. Raw data:
+`/var/lib/mcore/queue-observation-1793868813.jsonl` (601.60 seconds including final
+reads, 61 runtime samples and 11 database snapshots).
+
+| Provider | New releases | New inventories | Newly visited pages |
+| --- | ---: | ---: | ---: |
+| RuTracker | 1900 | 282 | 41 |
+| Kinozal | 0 | 1 | 0 |
+
+RuTracker rates were 190 releases/min, 28.2 inventories/min and 4.1 new pages/min.
+The earlier ten-minute study recorded 82, 7.7 and 2.0 respectively: observed ratios
+2.32x, 3.66x and 2.05x. Against the immediate three-minute startup baseline,
+inventory throughput increased from approximately 12 to 28.2/min (2.35x). These
+are different windows with different source availability and catalog frontiers,
+not controlled causal measurements or guaranteed sustained multipliers.
+
+306 successful RuTracker source downloads, zero errors, approximately 147.7s
+aggregate download-stage time. There were also 2133 local download admission
+deferrals and 352 search deferrals; those are not tracker HTTP requests. No new
+Kinozal sources were acquired during the hold; its one new inventory came from
+already prepared sources. Peer tasks: median 18, mean 21.21, maximum 49 of 1024.
+No stale source-worker samples; descriptors 32–275. RuTracker solver had no
+failure samples. Kinozal had a transient HTTPStatusError/backoff visible in eight
+samples and recovered during the same observation; catalog refresh/search work
+continued. Full tracker totals remain unknown.
+
+Final tracker catalog: 167528 RuTracker and 52144 Kinozal releases; stored
+inventories 29089 and 402. Full discovery and full inventories remain separate
+metrics. Kinozal's 935 discovered pages have all been visited at least once, but
+that is not proof that every video section/release is known. Zero newly visited
+pages here does not mean its scanner stopped: it was refreshing known pages and
+performing search/detail work.
