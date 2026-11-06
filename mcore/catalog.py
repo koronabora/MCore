@@ -411,6 +411,8 @@ class Catalog:
         async def run():
             try:
                 await operation()
+            except (Deferred, tracker_control.TrackerPaused):
+                log.debug('Background catalog refresh deferred: %s', key)
             except Exception:
                 log.exception('Background catalog refresh failed: %s', key)
         task = asyncio.create_task(run())

@@ -225,11 +225,14 @@ def test_monitor_loop_retries_failed_alert_then_sends_recovery(tmp_path, monkeyp
     watcher = notifications.Watcher({'providers':[]},{},tmp_path,'unused')
     watcher.state['summary_sent'] = 10**12
     count, attempts = [0], []
+    clock = [1000]
+    monkeypatch.setattr(notifications.time, 'time', lambda: clock[0])
     async def sample():
         count[0] += 1
         return {'problems':{'disk':'No space'} if count[0]<=3 else {}}
     async def sleep(_):
-        if count[0]>=5:
+        clock[0] += 60
+        if count[0]>=14:
             raise asyncio.CancelledError()
     class Bot:
         async def send(self,text):

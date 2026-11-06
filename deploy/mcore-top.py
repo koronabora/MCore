@@ -132,7 +132,7 @@ def activity(database):
     db.row_factory = sqlite3.Row
     try:
         db.execute('PRAGMA query_only=ON')
-        deadline = time.monotonic()+.75
+        deadline = time.monotonic()+2
         db.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
         users = [dict(row) for row in db.execute('''
             SELECT u.id,u.login,COUNT(s.hash) AS sessions,MAX(s.created) AS paired
@@ -190,7 +190,7 @@ def queue_activity(database, now):
     db.row_factory = sqlite3.Row
     try:
         db.execute('PRAGMA query_only=ON')
-        deadline = time.monotonic()+2
+        deadline = time.monotonic()+5
         db.set_progress_handler(lambda: int(time.monotonic()>deadline),1000)
         db.execute('BEGIN')
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -210,9 +210,9 @@ def queue_activity(database, now):
                     sum(completed>?) success_hour,max(completed) last_success FROM {table} GROUP BY {group}''',(now,now-3600)):
                 rows.append(dict(r))
         if 'identity_rechecks' in tables:
-            ready = {r[0] for r in db.execute("SELECT json_extract(payload,'$.release') FROM sync_jobs WHERE kind='detail' AND due<=?",(now,))}
             checks = db.execute('SELECT * FROM identity_rechecks').fetchall()
             pending = [r for r in checks if r['checked']<r['requested']]
+            ready = {r[0] for r in db.execute("SELECT json_extract(payload,'$.release') FROM sync_jobs WHERE kind='detail' AND due<=?",(now,))} if pending else set()
             rows.append(dict(kind='recheck',total=len(checks),pending=len(pending),
                              ready=sum(r['release'] in ready for r in pending),retrying=sum(bool(r['error']) for r in pending),
                              success_hour=sum(r['checked']>=r['requested'] and r['checked']>now-3600 for r in checks),
@@ -267,7 +267,7 @@ class QueueScan:
     def close(self):
         self.stopped = True
         if self.thread:
-            self.thread.join(timeout=3)
+            self.thread.join(timeout=6)
 
 
 class DiskScan:

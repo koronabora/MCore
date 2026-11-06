@@ -185,7 +185,7 @@ class Collector:
             except (OSError, subprocess.SubprocessError, ValueError, TypeError):
                 snapshot['errors'].append('Не удалось прочитать журнал '+key)
         if self.monitor.queues.thread:
-            self.monitor.queues.thread.join(timeout=3.1)
+            self.monitor.queues.thread.join(timeout=6.1)
         snapshot['queues'] = self.monitor.queues.snapshot()
         snapshot['workers'] = {}
         for name in ('catalog', 'source-index'):
@@ -225,14 +225,16 @@ def findings(snapshot, settings, now):
         problems['memory'] = 'Свободно менее 5% оперативной памяти'
     if (snapshot.get('rates', {}).get('cpu') or 0) >= 95:
         problems['cpu'] = 'Загрузка CPU не ниже 95%'
-    if snapshot.get('errors'):
-        problems['collection'] = 'Ошибка сбора системной статистики или чтения базы'
     for name, count in snapshot.get('journal_errors', {}).items():
         if count:
             problems['journal:'+name] = f'Ошибки в журнале {name} за последние 5 минут: {count} (до 100 последних записей)'
     queues = snapshot.get('queues', {})
-    if queues.get('error') or not queues.get('updated') or now-queues.get('updated', 0) > 180:
+    queue_stale = not queues.get('updated') or now-queues.get('updated', 0) > 180
+    if queue_stale:
         problems['queues'] = 'Нет свежего снимка очередей (ошибка чтения/сбора)'
+    errors = snapshot.get('errors', [])
+    if errors and not (queue_stale and all(str(error).startswith('База:') for error in errors)):
+        problems['collection'] = 'Ошибка сбора системной статистики или чтения базы'
     gate = queues.get('gateway', {})
     if gate.get('unavailable') or gate.get('failures', 0) >= 3:
         problems['gateway'] = 'Solver-шлюз недоступен или повторно не проходит проверку трекера'
@@ -255,24 +257,31 @@ def findings(snapshot, settings, now):
 
 class Alerts:
     """Persist observations separately from delivery: failed sends remain pending."""
-    def __init__(self, state, confirmations=2, reminder=21600):
+    def __init__(self, state, confirmations=2, reminder=21600, delays=None, recovery_delay=0):
         self.state, self.confirmations, self.reminder = state, confirmations, reminder
+        self.delays, self.recovery_delay = delays or {}, recovery_delay
 
     def observe(self, problems, now):
         for key in set(self.state) | set(problems):
             row = self.state.setdefault(key, dict(count=0, clear=0, sent=0, notified=False))
             if key in problems:
+                if not row['count']: row['since'] = now
+                row.setdefault('since', now)
+                row.pop('clear_since', None)
                 row.update(count=row['count']+1, clear=0, message=problems[key])
             else:
+                if not row['clear']: row['clear_since'] = now
+                row.setdefault('clear_since', now)
                 row.update(count=0, clear=row['clear']+1)
                 if not row['notified']:
                     del self.state[key]
 
     def pending(self, now):
         for key, row in list(self.state.items()):
-            if row['count'] >= self.confirmations and (not row['notified'] or now-row['sent'] >= self.reminder):
+            delay = self.delays.get(key, self.delays.get(key.split(':')[0], 0))
+            if row['count'] >= self.confirmations and now-row.get('since',now)>=delay and (not row['notified'] or now-row['sent'] >= self.reminder):
                 yield key, False, '⚠️ MCore: '+row['message']
-            elif row['notified'] and row['clear'] >= self.confirmations:
+            elif row['notified'] and row['clear'] >= self.confirmations and now-row.get('clear_since',now)>=self.recovery_delay:
                 yield key, True, '✅ Проблема устранена: '+row['message']
 
     def delivered(self, key, recovered, now):

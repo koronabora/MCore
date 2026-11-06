@@ -102,7 +102,10 @@ class Watcher:
         self.trackers = TrackerChecks(config, self.state.setdefault('trackers', {}), self.settings.get('tracker_interval', 900))
         for provider in config.get('providers', []):
             self.trackers.state.setdefault(provider, {})
-        self.alerts = Alerts(self.state.setdefault('alerts', {}), reminder=max(300, self.settings.get('reminder_seconds', 21600)))
+        self.alerts = Alerts(self.state.setdefault('alerts', {}), reminder=max(300, self.settings.get('reminder_seconds', 21600)),
+            delays={'queues':900, 'collection':900, 'tracker':600, 'tracker-stale':600,
+                    'gateway':600, 'journal':600, 'telemetry':300, 'cpu':300},
+            recovery_delay=600)
         self.collector = Collector(config, top_script)
         if self.collector and options.get('telegram', {}).get('token_file'):
             self.collector.secret_files.append(options['telegram']['token_file'])
@@ -138,13 +141,18 @@ class Watcher:
                         await bot.send(report(snapshot, 'all'))
                         self.state['summary_sent'] = now
                         self.save()
+                self.collection_failure_since = None
             except DeliveryError:
+                self.collection_failure_since = None
                 log.warning('Telegram delivery failed; notification remains pending')
             except Exception as error:
                 log.error('Health collection failed (%s)', type(error).__name__)
                 # The collector itself may fail (including ENOSPC). Do not require
                 # a successful disk write before reporting that failure.
-                if bot and time.time()-getattr(self, 'collection_alert', 0) >= 3600:
+                failed_at = time.time()
+                if getattr(self, 'collection_failure_since', None) is None:
+                    self.collection_failure_since = failed_at
+                if bot and failed_at-self.collection_failure_since >= 900 and failed_at-getattr(self, 'collection_alert', 0) >= 3600:
                     try:
                         await bot.send('⚠️ MCore: монитор не смог собрать или сохранить статистику. Проверьте диск и службу mcore-monitor.')
                         self.collection_alert = time.time()
