@@ -74,7 +74,10 @@ def compatible(left, right):
     # Later seasons may carry their own release year. Require the same original
     # title and chronological seasons, not a shared translated title bridge.
     delta_year, delta_season = a['year']-b['year'], a['season']-b['season']
-    same_name = bool(a['foreign'] & b['foreign']) or not a['foreign'] and not b['foreign'] and a['aliases'] == b['aliases']
+    # A missing original name is not a conflicting original name. Shared
+    # translated titles still require chronological season/year evidence below;
+    # known conflicting originals were rejected above, including across groups.
+    same_name = bool(a['foreign'] & b['foreign']) or (not a['foreign'] or not b['foreign']) and bool(a['aliases'] & b['aliases'])
     later_seasons = min(a['season'],b['season']) > 1 and bool(a['foreign'] & b['foreign'])
     return bool(same_name and (delta_year*delta_season >= 0 or later_seasons and abs(delta_year)<=3)
                 and abs(delta_year) <= max(30 if later_seasons else 3, 4*abs(delta_season)))

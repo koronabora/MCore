@@ -230,7 +230,7 @@ class Catalog:
             for alias in aliases if year or kind == 'series' else set():
                 candidates.update(r['movie'] for r in db.execute('SELECT movie FROM title_links WHERE alias=? AND kind=? AND year=?', (alias, kind, year)))
             if prior and old.get('identity_version', 0) >= 3 and item['movie'] == old['movie']:
-                candidates = {old['movie']}
+                candidates.add(old['movie'])
             groups = {mid: [json.loads(r['data']) for r in db.execute('SELECT data FROM releases WHERE movie=?', (mid,))] for mid in candidates}
             groups = {mid: rows for mid, rows in groups.items() if rows and all(compatible(item, r) for r in rows)}
             identifiers = {k: {v} for k, v in ids.items()}
@@ -250,6 +250,14 @@ class Catalog:
                 for previous, rows in groups.items():
                     if previous == target:
                         continue
+                    # This is a complete, compatibility-checked current card move,
+                    # not an ambiguous split. Keep its active URL usable even if
+                    # an older split had retired that same ID.
+                    outside = db.execute("SELECT 1 FROM releases WHERE movie NOT IN ("+
+                        ','.join('?' for _ in groups)+") AND EXISTS (SELECT 1 FROM json_each(releases.data,'$.movie_aliases') WHERE value=?) LIMIT 1",
+                        (*groups,previous)).fetchone()
+                    if not outside:
+                        db.execute('DELETE FROM retired_movie_aliases WHERE alias=?',(previous,))
                     for other in rows:
                         other['movie'] = target
                         other['movie_aliases'] = list(dict.fromkeys(other.get('movie_aliases', [])+[previous]))
