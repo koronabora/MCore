@@ -11,7 +11,7 @@ from rapidfuzz.fuzz import WRatio
 from .jackett import Jackett
 from .metadata import Metadata, clean_description
 from .images import ImageCache
-from .identity import compatible, event_key
+from .identity import compatible, event_key, identity_name
 from .relocation import moved
 from . import episodes, series_numbering, tracker_control
 from .jackett_gate import Deferred
@@ -69,6 +69,7 @@ def normalize(provider, row):
     translated = re.search(r'\)\s+/?\s*([A-Za-z][A-Za-z0-9 .:\'’-]+?)\s*[-/]*\s*$', title_part)
     if translated:
         aliases.append(translated[1].strip(' -/'))
+    aliases = [a for a in aliases if identity_name(a)]
     original = next((a for a in aliases if re.search('[a-z]', a, re.I) and not re.search('[а-яё]', a, re.I)), clean)
     canonical = title_key(original)
     cycle = bool(re.search(r'(?i)цикл фильмов|сборник фильмов|фильмы\s*[: ]*\d+\s*[-–]\s*\d+', title))
@@ -221,7 +222,7 @@ class Catalog:
                     before = item['movie']
             kind = 'anime' if re.search(r'(?i)\[TV\]|\bаниме\b|сёнэн', item['release_title']) else 'series' if item.get('series') else 'film'
             year = item.get('year', '') if kind == 'film' else ''
-            aliases = {title_key(a) for a in item.get('title_aliases', [])+[item['title']] if a}
+            aliases = {title_key(a) for a in item.get('title_aliases', [])+[item['title']] if identity_name(a)}
             ids = item.get('external_ids', {})
             strong = {f'{source}:{value}' for source, value in ids.items() if source in ('imdb', 'kinopoisk') and value}
             candidates = set()

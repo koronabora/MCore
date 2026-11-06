@@ -3,6 +3,17 @@ import re
 from functools import lru_cache
 
 
+def identity_name(value):
+    """Reject tracker format/episode fields masquerading as slash-separated titles."""
+    return bool(value.strip()) and not re.match(
+        r'(?ix)^\s*(?:web[ ._-]?(?:dl\w*|rip)|bd[ ._-]?(?:rip|remux)|blu[ ._-]?ray|'
+        r'uhd\b|hdrip|hdtv\w*|dvd(?:rip|remux|[ ._-]?[59])?|satrip|tv[ ._-]?rip|'
+        r'(?:s\d{1,3})?e\d+(?:\b|[-_])|s\d{1,3}(?:\b|e\d)|'
+        r'(?:seasons?|episodes?|сезоны?|серии)\s*[:\d]|'
+        r'(?:dub|mvo|dvo|avo|sub|hevc|avc|h[ .]?26[45]|x26[45]|aac|ac3|dts|sdr|hdr|'
+        r'original\s+(?:eng|rus)|rus\s+sub)\b|(?:720|1080|2160)[pi]\b)',value)
+
+
 def event_key(title):
     # Sports titles contain competition, round, teams and date. A generic
     # championship name (or "Men") is never an alternative work title.
@@ -21,7 +32,7 @@ def _facts(provider, rid, title, series):
     if not parsed:
         year_match = re.search(r'\b(?:19|20)\d{2}\b', title)
         parsed = {'title_aliases':[title], 'year':year_match[0] if year_match else '', 'series':series}
-    aliases = {title_key(a) for a in parsed.get('title_aliases', []) if a}
+    aliases = {title_key(a) for a in parsed.get('title_aliases', []) if identity_name(a)}
     # Some tracker headers put the season before the slash/original title.
     # The display-title parser intentionally stops at that season; identity
     # still needs the subsequent original name, not technical slash segments.
@@ -29,7 +40,7 @@ def _facts(provider, rid, title, series):
     header = re.split(r'\b(?:19|20)\d{2}\b', header)[0]
     for part in header.split('/'):
         part = re.split(r'(?i)\b(?:series|seasons?|s\d+e?\d*|WEB\w*|BDRip|BDRemux|HDRip|HDTV\w*|DVD\w*|SATRip|DUB|MVO|DVO|AVO|HEVC)\b',part)[0].strip(' .,-')
-        if re.match(r'[A-Za-z]',part) and not re.search('[а-яё]',part,re.I) and len(part)>3:
+        if identity_name(part) and re.match(r'[A-Za-z]',part) and not re.search('[а-яё]',part,re.I) and len(part)>3:
             aliases.add(title_key(part))
     foreign = {a for a in aliases if re.search('[a-z]', a) and not re.search('[а-яё]', a)}
     season = re.search(r'\d+', str(parsed.get('season', '')))
