@@ -11,7 +11,7 @@ from . import media_sources
 from . import film_collections
 
 
-SOURCE_CATALOG_VERSION = 6
+SOURCE_CATALOG_VERSION = 7
 
 
 def identify(name, release):
@@ -21,6 +21,19 @@ def identify(name, release):
     if release.get('cycle') and film:
         number = int(part[1]) if part else 1
         return f'film{int(film[1]):03}part{number:03}', int(film[1]), number
+    evidence = series_numbering.filename(name)
+    if evidence['explicit']:
+        if evidence['ambiguous'] or len(evidence['episodes']) != 1:
+            return '', None, None
+        season = evidence['season']
+        notation = series_numbering.parse(release.get('tracker_title') or release.get('release_title',''))
+        if season is None and len(notation['seasons']) == 1:
+            season = notation['seasons'][0]
+        if season is None and not notation['seasons'] and str(release.get('season','')).isdigit():
+            season = int(release['season'])
+        if season is not None:
+            number = evidence['episodes'][0]
+            return f's{season:03}e{number:04}', season, number
     if re.search(r'(?i)S\d+[ ._-]*E\d+(?:[ ._-]+E?\d+(?![\da-z])|E\d+)', normalized):
         return '', None, None
     if re.search(r'(?i)(?<![a-z0-9])\d+x\d+\s*[-–]\s*(?:\d+x)?\d+(?![\da-z])', normalized):
@@ -128,12 +141,13 @@ def catalog(store, releases, aliases, uid, ignore_derived=False):
         history = db.execute(f'SELECT * FROM episode_history WHERE user=? AND movie IN ({movie_placeholders}) ORDER BY updated', (uid, *aliases)).fetchall()
         totals = {}
         for row in db.execute(f'SELECT * FROM season_metadata WHERE movie IN ({movie_placeholders})', aliases):
-            if row['origin'].startswith('catalog:') and (ignore_derived or row['origin'] != 'catalog:season-wide-v4'):
+            if row['origin'].startswith('catalog:') and (ignore_derived or row['origin'] != 'catalog:season-wide-v5'):
                 continue
             totals[row['season']] = max(totals.get(row['season'], 0), row['total'])
         jobs = {r['release']: dict(r) for r in db.execute(f'SELECT * FROM source_index_jobs WHERE release IN ({placeholders})', tuple(by_release))}
         external = db.execute(f'SELECT * FROM external_episodes WHERE movie IN ({movie_placeholders})', aliases).fetchall()
     groups, manifests = {}, {}
+    media = media_sources.snapshot(store, releases, uid)
     for row in rows:
         if row['release'] not in by_release:
             continue
@@ -146,13 +160,32 @@ def catalog(store, releases, aliases, uid, ignore_derived=False):
         if identity:
             file.update(episode=identity, season=season, number=number)
             by_release[row['release']]['series'] = True
+        else:
+            evidence = series_numbering.filename(file['name'])
+            if evidence['explicit'] and (evidence['ambiguous'] or len(evidence['episodes']) != 1):
+                file.update(episode=f"file:{file['torrent']}:{file['index']}",season=None,number=None,
+                            numbering_status='ambiguous-file')
         manifests.setdefault(row['release'], []).append(file)
+    # Remux files are episode sources too. They must not appear under every work.
+    for source in media:
+        if source['kind'] != 'remux':
+            continue
+        release = by_release[source['release']]
+        identity, season, number = identify(source['name'],release)
+        evidence = series_numbering.filename(source['name'])
+        if not identity and release.get('series'):
+            season = evidence['season']
+            identity = f"release:{release['id']}:season:{season}"
+            source['numbering_status'] = 'unresolved-source-numbering'
+        source.update(episode=identity or f"media:{source['torrent']}:{source['disc']}",season=season,number=number)
+        manifests.setdefault(source['release'], []).append(source)
     physical = {}
     for rid, files in manifests.items():
         series_numbering.remap(by_release[rid], files)
         film_collections.annotate(by_release[rid],files)
         for file in files:
-            physical[file['torrent'],file['index']] = file['episode']
+            if 'index' in file:
+                physical[file['torrent'],file['index']] = file['episode']
     # History follows its physical torrent/file, not an ambiguous old season ID.
     # Original database rows are kept intact, including old canonical IDs.
     progress = {}
@@ -170,6 +203,8 @@ def catalog(store, releases, aliases, uid, ignore_derived=False):
             continue
         key = file['episode']
         item = groups.setdefault(key, dict(id=key, season=file['season'], number=file['number'], name=file['name'], sources=[], position=0, completed=False, last_watched=key == latest))
+        if file.get('numbering_status') == 'unresolved-source-numbering':
+            item['name'] = 'Файлы раздачи · отдельная нумерация'
         if file.get('work_kind')=='film':
             if not item.get('kind') or re.search('[А-Яа-я]',file['work_name']):
                 item.update(name=file['work_name'],kind='film',year=file['work_year'])
@@ -254,7 +289,7 @@ def catalog(store, releases, aliases, uid, ignore_derived=False):
                 indexed_releases=list(manifests), indexing=pending(store, releases),
                 source_manifests=torrent_manifests.summaries(store, releases),
                 dvd_sources=dvd.snapshot(store, releases, uid),
-                media_sources=media_sources.snapshot(store, releases, uid),
+                media_sources=media,
                 index_errors={rid: j['error'] for rid, j in jobs.items() if j['error']})
 
 
@@ -271,4 +306,4 @@ def refresh_season_totals(store, movie, connection=None):
         db.execute("DELETE FROM season_metadata WHERE movie=? AND origin LIKE 'catalog:%'", (movie,))
         for season, total in totals.items():
             db.execute('INSERT OR IGNORE INTO season_metadata(movie,season,total,origin) VALUES (?,?,?,?)',
-                       (movie, season, total, 'catalog:season-wide-v4'))
+                       (movie, season, total, 'catalog:season-wide-v5'))

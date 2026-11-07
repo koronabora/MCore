@@ -1,7 +1,7 @@
 """Explicit tracker season/part/episode notation; never rewrite the source title."""
 import re
 
-VERSION = 1
+VERSION = 2
 NUMBERS = r'\d{1,3}(?:\s*[-–—]\s*\d{1,3})?(?:\s*,\s*\d{1,3}(?:\s*[-–—]\s*\d{1,3})?)*'
 
 
@@ -49,6 +49,35 @@ def parse(title):
             result['total'] = int(total[1])
         break
     return result
+
+
+def filename(name):
+    """Explicit path evidence, including source-local/combined episode notation.
+
+    A/B suffixes and two named stories are not a canonical episode number.
+    Keep their season evidence so the UI can offer a release's files separately.
+    """
+    path = name.replace('\\', '/')
+    base = path.rsplit('/', 1)[-1]
+    season_labels = re.findall(r'(?i)(?:\bseason|\bсезон)[ ._-]*(\d{1,3})(?!\d)|(?<!\w)(\d{1,3})[ ._-]*сезон', path)
+    seasons = {int(a or b) for a,b in season_labels}
+    token = r'(\d{1,4})(?:\s*[-–—+]\s*(?:E(?:P)?[ ._-]*)?(\d{1,4}))?([ABab]?)(?![a-z0-9])'
+    match = re.search(r'(?i)(?<![a-z0-9])S[ ._-]*(\d{1,3})[ ._-]*E(?:P(?:ISODE)?)?[ ._-]*'+token, base)
+    if match:
+        seasons.add(int(match[1]))
+        first,last,suffix = match.group(2,3,4)
+    else:
+        match = re.search(r'(?i)(?<![a-z0-9])(?:episodes?|ep|серия|эпизод|E)[ ._-]*'+token,base)
+        if not match:
+            return dict(season=next(iter(seasons)) if len(seasons)==1 else None, episodes=[], ambiguous=False, explicit=False)
+        first,last,suffix = match.group(1,2,3)
+    first,last = int(first),int(last or first)
+    tail = re.sub(r'^[ ._-]+','',base[match.end():])
+    paired = bool(re.search(r'\S\s+-\s+\S',tail) or re.match(r'(?i)E\d',tail))
+    ambiguous = bool(suffix or paired or len(seasons)>1 or not 0<first<=last<=999)
+    return dict(season=next(iter(seasons)) if len(seasons)==1 else None,
+        episodes=list(range(first,last+1)) if 0<first<=last<=999 else [],
+        ambiguous=ambiguous, explicit=True)
 
 
 def remap(release, files):

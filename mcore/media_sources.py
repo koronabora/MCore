@@ -50,6 +50,9 @@ def snapshot(store, releases, uid=None):
         for release in releases:
             if source_presentation.supplemental(release):
                 continue
+            manifest=db.execute('SELECT data FROM torrent_manifests WHERE release=? AND torrent=?',
+                (release['id'],release.get('torrent_id',''))).fetchone()
+            files={f['name'].replace('\\','/'):f for f in json.loads(manifest['data']).get('files',[])} if manifest else {}
             for row in db.execute('''SELECT j.*,c.data FROM media_jobs j LEFT JOIN media_catalog c
                 ON c.release=j.release AND c.disc=j.disc AND c.torrent=j.torrent
                 WHERE j.release=? AND j.torrent=? ORDER BY j.root''',(release['id'],release.get('torrent_id',''))):
@@ -61,8 +64,11 @@ def snapshot(store, releases, uid=None):
                     for title in data['titles']:
                         saved=db.execute('SELECT position,completed FROM media_history WHERE user=? AND source=?',(uid,title['source'])).fetchone()
                         title.update(position=saved['position'] if saved else 0,completed=bool(saved['completed']) if saved else False)
-                result.append(dict(data,release=release['id'],disc=row['disc'],torrent=row['torrent'],
-                    kind=row['kind'],name=row['root'],pending=not bool(row['completed']),error=row['error']))
+                source=dict(data,release=release['id'],disc=row['disc'],torrent=row['torrent'],
+                    kind=row['kind'],name=row['root'],pending=not bool(row['completed']),error=row['error'])
+                if row['kind']=='remux' and row['root'] in files:
+                    source.update(index=files[row['root']]['index'],size=files[row['root']]['size'])
+                result.append(source)
     return result
 
 
