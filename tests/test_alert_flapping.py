@@ -32,6 +32,16 @@ def test_critical_alerts_remain_prompt_and_failed_delivery_is_retried():
     assert list(alerts.pending(61))==[('service',False,'⚠️ MCore: down')]
 
 
+def test_public_route_and_dependent_recheck_have_separate_thresholds():
+    snapshot=dict(service={'ActiveState':'active'},api_ok=False,local_api_ok=True,api_error='ConnectTimeout',
+                  queues={'updated':4000,'rows':[dict(kind=k,ready=2,last_success=100) for k in ('detail','recheck')]})
+    result=findings(snapshot,{'started':1},4000)
+    assert set(result)=={'public-route','queue:detail'}
+    snapshot.update(local_api_ok=False)
+    snapshot['queues']['updated']=11000
+    assert set(findings(snapshot,{'started':1},11000))=={'api','queue:detail','queue:recheck'}
+
+
 def test_cached_queue_snapshot_survives_transient_read_failure_and_deduplicates():
     snapshot=dict(service={'ActiveState':'active'},api_ok=True,errors=[],queues={'updated':1000,'error':'interrupted'})
     assert not findings(snapshot,{},1060)

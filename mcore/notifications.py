@@ -103,7 +103,7 @@ class Watcher:
         for provider in config.get('providers', []):
             self.trackers.state.setdefault(provider, {})
         self.alerts = Alerts(self.state.setdefault('alerts', {}), reminder=max(300, self.settings.get('reminder_seconds', 21600)),
-            delays={'queues':900, 'collection':900, 'tracker':600, 'tracker-stale':600,
+            delays={'queues':900, 'collection':900, 'public-route':600, 'tracker':600, 'tracker-stale':600,
                     'gateway':600, 'journal':600, 'telemetry':300, 'cpu':300},
             recovery_delay=600)
         self.collector = Collector(config, top_script)

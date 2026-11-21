@@ -161,9 +161,19 @@ class Collector:
         # Requests need TLS verification even on localhost. No admin credentials.
         try:
             context = ssl.create_default_context(cafile=self.config['tls_cert'])
+            url = httpx.URL(self.config['public_url'].rstrip('/')+'/v1/home')
             with httpx.Client(verify=context, trust_env=False, timeout=5) as client:
-                response = client.get(self.config['public_url'].rstrip('/')+'/v1/home')
-                snapshot['api_ok'] = response.status_code == 401
+                try:
+                    response = client.get(url)
+                    snapshot['api_ok'] = response.status_code == 401
+                    if not snapshot['api_ok']:
+                        snapshot['api_error'] = 'HTTP '+str(response.status_code)
+                except httpx.HTTPError as error:
+                    snapshot.update(api_ok=False, api_error=type(error).__name__)
+                if not snapshot['api_ok']:
+                    local = client.get(url.copy_with(host='127.0.0.1'),headers={'Host':url.netloc.decode()},
+                                       extensions={'sni_hostname':url.host})
+                    snapshot['local_api_ok'] = local.status_code == 401
         except (httpx.HTTPError, OSError, ValueError):
             snapshot['api_ok'] = False
         snapshot['journal_errors'] = {}
@@ -205,7 +215,10 @@ def findings(snapshot, settings, now):
     if snapshot.get('service', {}).get('ActiveState') != 'active':
         problems['service'] = 'MCore остановлен или служба завершилась с ошибкой'
     if not snapshot.get('api_ok'):
-        problems['api'] = 'HTTPS API MCore не отвечает ожидаемым образом'
+        if snapshot.get('local_api_ok'):
+            problems['public-route'] = 'Публичный HTTPS недоступен с сервера ('+snapshot.get('api_error','ошибка')+'); локальный API отвечает'
+        else:
+            problems['api'] = 'HTTPS API MCore не отвечает ожидаемым образом'
     for name, worker in snapshot.get('workers', {}).items():
         if worker.get('status') != 'running' or now-worker.get('updated', 0) > 90:
             problems['worker:'+name] = 'Фоновый работник '+name+' не работает или восстанавливается'
@@ -239,7 +252,11 @@ def findings(snapshot, settings, now):
     if gate.get('unavailable') or gate.get('failures', 0) >= 3:
         problems['gateway'] = 'Solver-шлюз недоступен или повторно не проходит проверку трекера'
     for row in queues.get('rows', []):
-        if row.get('ready') and now-max(row.get('last_success') or 0, settings.get('started', now)) >= settings.get('stall_seconds', 3600):
+        threshold = settings.get('stall_seconds', 3600)
+        # Rechecks are a subset of detail jobs, not an independent worker.
+        if row['kind']=='recheck':
+            threshold = settings.get('recheck_stall_seconds',3*threshold)
+        if row.get('ready') and now-max(row.get('last_success') or 0, settings.get('started', now)) >= threshold:
             problems['queue:'+row['kind']] = 'Очередь '+row['kind']+': есть готовые задания, давно нет успешных завершений'
     for provider, row in snapshot.get('trackers', {}).items():
         if row.get('status') in ('error', 'auth'):
