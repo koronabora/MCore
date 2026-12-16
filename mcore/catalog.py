@@ -467,6 +467,24 @@ class Catalog:
             rows = db.execute('SELECT data FROM releases WHERE movie IN (' + ','.join('?' for _ in identities) + ')', tuple(identities))
             return safe([i for row in rows if self.enabled(i := json.loads(row['data']))])
 
+    def store_detail(self, rid, detail):
+        # A tracker response may arrive after a newer search or availability update.
+        item = self.release(rid)
+        if not item:
+            return None
+        if not detail.get('detail_title'):
+            raise ValueError('Tracker title missing; retain cached release')
+        item.update({k:v for k,v in detail.items() if v and k != 'detail_title'})
+        parsed = normalize(item['provider'], {'Id': item['source_id'], 'Title': detail['detail_title'],
+                           'series': item.get('detail_series'), 'TitleOrigin': 'tracker-detail'})
+        if parsed:
+            for field in ('title', 'title_aliases', 'movie', 'series', 'season', 'release_title', 'tracker_title', 'title_origin', 'numbering'):
+                item[field] = parsed[field]
+        item['metadata_at'] = time.time()
+        item['detail_verified'] = True
+        self.put(item)
+        return item
+
     async def detail(self, rid):
         item = self.release(rid)
         if item is None:
@@ -478,22 +496,18 @@ class Catalog:
                 lock = self.detail_locks.setdefault(rid, asyncio.Lock())
                 async with lock:
                     item = self.release(rid)
+                    if not item:
+                        return None
                     if item.get('metadata_at', 0) < time.time()-86400:
                         try:
                             detail = await self.metadata.detail(item['provider'], item['source_id'])
-                            if not detail.get('detail_title'):
-                                raise ValueError('Tracker title missing; retain cached release')
-                            item.update({k:v for k,v in detail.items() if v or k == 'detail_title'})
-                            if item.get('detail_title'):
-                                parsed = normalize(item['provider'], {'Id': item['source_id'], 'Title': item.pop('detail_title'), 'series': item.get('detail_series'), 'TitleOrigin': 'tracker-detail'})
-                                if parsed:
-                                    for field in ('title', 'title_aliases', 'movie', 'series', 'season', 'release_title', 'tracker_title', 'title_origin', 'numbering'):
-                                        item[field] = parsed[field]
-                            item['metadata_at'] = time.time()
-                            item['detail_verified'] = True
+                            return self.store_detail(rid, detail)
                         except (tracker_control.TrackerPaused, Deferred):
                             raise
                         except (httpx.HTTPError, ValueError, KeyError):
+                            item = self.release(rid)
+                            if not item or item.get('metadata_at',0) >= time.time()-86400:
+                                return item
                             item['metadata_at'] = time.time()-86400+900
                         self.put(item)
             return item

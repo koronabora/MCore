@@ -125,6 +125,10 @@ async def _resolve(catalog, release):
     if getattr(catalog, 'metadata', None) and not state.get('detail_checked'):
         with measured(catalog, release['provider'], 'detail'):
             fresh = await catalog.metadata.detail(release['provider'], release['source_id'])
+        if fresh.get('detail_title') and hasattr(catalog,'store_detail'):
+            catalog.store_detail(release['id'], fresh)
+            if fresh.get('magnet'):
+                return fresh['magnet']
         if fresh.get('magnet'):
             release = catalog.release(release['id']) or release
             release['magnet'] = fresh['magnet']

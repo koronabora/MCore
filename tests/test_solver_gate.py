@@ -10,6 +10,30 @@ from mcore.solver_gate import SolverGate, app
 from mcore.metadata import Metadata
 
 
+def test_catalog_browser_is_bounded_and_isolated():
+    async def scenario():
+        calls = []
+        async def upstream(request):
+            calls.append(json.loads(request.content))
+            return httpx.Response(200,json={'status':'ok'})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+            gate = SolverGate(client, interval=0, catalog='rutracker')
+            request = dict(cmd='request.get',url='https://rutracker.org/forum/viewtopic.php?t=33')
+            await gate.request(request)
+            await gate.request(dict(request,url='https://rutracker.org/forum/viewforum.php?f=7&start=50'))
+            assert calls[0]['session']==calls[1]['session'] and calls[1]['session_ttl_minutes']==30
+            assert calls[0]['disableMedia'] and calls[1]['disableMedia']
+            await gate.request(dict(request,cookies=[{'name':'user'}]))
+            assert calls[2]['cmd']=='sessions.destroy' and 'session' not in calls[3]
+            await gate.request(dict(request,url='https://kinozal.me/details.php?id=1'))
+            assert 'session' not in calls[4]
+            await gate.request(request)
+            gate.expire()
+            await gate.task
+            assert calls[-1]['cmd']=='sessions.destroy' and gate.session is None
+    asyncio.run(scenario())
+
+
 def test_watchdog_only_recovers_repeated_browser_failures_when_idle():
     spec = importlib.util.spec_from_file_location('watchdog', Path(__file__).parents[1]/'deploy'/'solver-watchdog.py')
     module = importlib.util.module_from_spec(spec)

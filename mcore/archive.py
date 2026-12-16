@@ -1,4 +1,5 @@
 """Public paginated video listings; authenticated torrent retrieval remains in Jackett."""
+import asyncio
 import re
 from urllib.parse import urlparse, parse_qs
 from bs4 import BeautifulSoup
@@ -10,6 +11,12 @@ def parse(provider, html, path):
         tag.unwrap()
     soup.smooth()
     rows, links = [], set()
+    def add(tr, row):
+        row['TitleOrigin'] = 'tracker-list'
+        magnet = tr.select_one('a[href^="magnet:?"]')
+        if magnet and re.search(r'xt=urn:btih:(?:[a-fA-F0-9]{40}|[A-Z2-7]{32})(?:&|$)',magnet['href']):
+            row['Magnet'] = magnet['href']
+        rows.append(row)
     query = parse_qs(urlparse(path).query)
     if provider == 'kinozal':
         if not soup.select('td.nam'):
@@ -18,7 +25,7 @@ def parse(provider, html, path):
             a = tr.select_one('td.nam a[href^="/details.php?id="]')
             cells = tr.select('td')
             if a and len(cells) >= 6:
-                rows.append({'Id': parse_qs(urlparse(a['href']).query)['id'][0], 'Title': re.sub(r'\s+', ' ', a.get_text()).strip(),
+                add(tr, {'Id': parse_qs(urlparse(a['href']).query)['id'][0], 'Title': re.sub(r'\s+', ' ', a.get_text()).strip(),
                              'Size': cells[3].get_text(' ', strip=True), 'Seeds': cells[4].get_text(), 'Peers': cells[5].get_text()})
         category = query.get('c', ['1002'])[0]
         page = int(query.get('page', ['0'])[0])
@@ -57,7 +64,7 @@ def parse(provider, html, path):
             def text(selector):
                 node = tr.select_one(selector)
                 return node.get_text('', strip=True) if node else ''
-            rows.append({'Id': match[1], 'Title': re.sub(r'\s+', ' ', a.get_text()).strip(), 'Size': text('a.f-dl'),
+            add(tr, {'Id': match[1], 'Title': re.sub(r'\s+', ' ', a.get_text()).strip(), 'Size': text('a.f-dl'),
                          'Seeds': text('.seedmed'), 'Peers': text('.leechmed')})
         if not is_index:
             forum = query['f'][0]; start = int(query.get('start', ['0'])[0]); pages = []
@@ -67,17 +74,6 @@ def parse(provider, html, path):
                     pages.append(int(values['start'][0]))
             if pages:
                 links.update(f'/forum/viewforum.php?f={forum}&start={p}' for p in pages)
-    for row in rows:
-        row['TitleOrigin'] = 'tracker-list'
-        # Listing HTML may expose magnets directly. Keep them without an extra
-        # topic request; never derive an infohash from the numeric topic ID.
-        rid=str(row['Id'])
-        topic=next((a for a in soup.select('a.torTopic[href]') if parse_qs(urlparse(a['href']).query).get('t')==[rid]),None) if provider=='rutracker' else soup.select_one(f'td.nam a[href="/details.php?id={rid}"]')
-        tr=topic.find_parent('tr') if topic else None
-        if tr:
-            magnet=tr.select_one('a[href^="magnet:?"]')
-            if magnet and re.search(r'xt=urn:btih:(?:[a-fA-F0-9]{40}|[A-Z2-7]{32})(?:&|$)',magnet['href']):
-                row['Magnet']=magnet['href']
     return rows, sorted(links)
 
 
@@ -114,5 +110,7 @@ async def page(metadata, provider, path, include_sections=False):
     if not re.fullmatch(valid, path):
         raise ValueError('Invalid archive cursor')
     html = await metadata.html(provider, path)
-    result = parse(provider, html, path)
-    return (*result, sections(provider,html,path)) if include_sections else result
+    def extract():
+        result = parse(provider, html, path)
+        return (*result, sections(provider,html,path)) if include_sections else result
+    return await asyncio.to_thread(extract)

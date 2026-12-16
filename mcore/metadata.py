@@ -123,7 +123,10 @@ class Metadata:
         if provider not in self.sites or not str(rid).isdigit():
             raise ValueError('Invalid tracker detail')
         path = ('/details.php?id=' if provider == 'kinozal' else '/forum/viewtopic.php?t=') + str(rid)
-        return parse_detail(provider, await self.html(provider, path), self.sites[provider]+path)
+        return await asyncio.to_thread(parse_detail, provider, await self.html(provider, path), self.sites[provider]+path)
+
+    def cooling_down(self, provider):
+        return time.monotonic() < self.routes.get(provider,self).retry_at
 
     async def html(self, provider, path):
         if provider in self.routes:

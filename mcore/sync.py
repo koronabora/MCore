@@ -98,12 +98,19 @@ class Synchronizer:
 
     def _next_job(self, only_provider, turn):
         kinds = ('archive', 'detail', 'screenshots', 'search')
+        cooling = getattr(getattr(self.catalog,'metadata',None),'cooling_down',None)
+        if only_provider and cooling and cooling(only_provider):
+            # Keep the HTML queue intact during a solver outage. Account
+            # searches use a separate transport but still share admission.
+            if only_provider in self.catalog.config.get('public_catalog_providers', []):
+                return None, turn
+            kinds = ('search',)
         job = None
         with self.store.connect() as db:
             first_pass = db.execute("SELECT 1 FROM sync_jobs WHERE kind='archive' AND completed=0 AND due<=?"+
                 (' AND provider=?' if only_provider else '')+' LIMIT 1',
                 (time.time(),only_provider) if only_provider else (time.time(),)).fetchone()
-            if first_pass:
+            if first_pass and len(kinds)>1:
                 kinds = ('archive', 'archive', 'detail', 'archive', 'archive', 'screenshots', 'archive', 'search')
             for i in range(len(kinds)):
                 kind = kinds[(turn+i)%len(kinds)]
@@ -113,7 +120,7 @@ class Synchronizer:
                     (' AND provider=?' if only_provider else '')+guest_filter+' ORDER BY (completed>0),due LIMIT 1',
                     ((kind, time.time(), only_provider) if only_provider else (kind, time.time()))+tuple(guest)).fetchone()
                 if job:
-                    return job, (turn+i+1)%len(kinds)
+                    return job, turn if len(kinds)==1 else (turn+i+1)%len(kinds)
         return None, turn
 
     async def _step(self, only_provider=None):
