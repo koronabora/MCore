@@ -31,6 +31,7 @@ class Store:
                 CREATE TABLE IF NOT EXISTS queries (user TEXT, query TEXT, updated REAL, PRIMARY KEY(user,query));
                 CREATE TABLE IF NOT EXISTS releases (id TEXT PRIMARY KEY, movie TEXT, data TEXT, updated REAL);
                 CREATE INDEX IF NOT EXISTS releases_movie ON releases(movie);
+                CREATE INDEX IF NOT EXISTS releases_updated ON releases(updated);
                 CREATE INDEX IF NOT EXISTS releases_torrent ON releases(json_extract(data,'$.torrent_id'));
                 CREATE INDEX IF NOT EXISTS releases_magnet_ready ON releases(id)
                     WHERE substr(json_extract(data,'$.magnet'),1,7)='magnet:';
@@ -59,6 +60,8 @@ class Store:
                 CREATE TABLE IF NOT EXISTS metadata_only_torrents (torrent TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS source_index_jobs (release TEXT PRIMARY KEY, due REAL, attempts INTEGER DEFAULT 0, error TEXT DEFAULT '', completed REAL DEFAULT 0);
                 CREATE INDEX IF NOT EXISTS source_index_due ON source_index_jobs(completed,due);
+                CREATE INDEX IF NOT EXISTS source_provider_due ON source_index_jobs(substr(release,1,instr(release,':')-1),due)
+                    WHERE completed=0;
                 CREATE TABLE IF NOT EXISTS source_prepared (release TEXT PRIMARY KEY, torrent TEXT NOT NULL, prepared REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS source_resolution (release TEXT PRIMARY KEY, data TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS source_versions (release TEXT PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 0);

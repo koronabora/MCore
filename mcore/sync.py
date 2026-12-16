@@ -26,19 +26,31 @@ class Synchronizer:
     def seed(self):
         with self.store.connect() as db:
             queries = [r['query'] for r in db.execute('SELECT DISTINCT query FROM queries')]
+            existing = {(r['provider'],r['payload']) for r in db.execute("SELECT provider,payload FROM sync_jobs WHERE kind='search'")}
             for provider in self.catalog.config['providers']:
                 for query in ['', *queries]:
-                    self.enqueue(db, 'search', provider, {'query': query})
+                    if (provider,json.dumps({'query':query})) not in existing:
+                        self.enqueue(db, 'search', provider, {'query': query})
                 if self.catalog.metadata and self.catalog.config.get('archive_enabled', True):
                     paths = [f'/browse.php?c={c}&page=0' for c in (1001, 1002, 1003, 1006, 1)] if provider == 'kinozal' else ['/forum/index.php']
                     for path in paths:
                         self.enqueue(db, 'archive', provider, {'path': path})
+            db.commit()
             since = db.execute("SELECT value FROM sync_state WHERE key='seed-updated-051'").fetchone()
             timestamp = time.time()
-            for row in db.execute('SELECT data FROM releases WHERE updated>?', (float(since['value']) if since else 0,)).fetchall():
-                item = json.loads(row['data'])
-                if item['provider'] in self.catalog.config['providers'] and self.catalog.enabled(item):
-                    self.enqueue(db, 'detail', item['provider'], {'release': item['id']})
+            cursor = (float(since['value']) if since else 0, 9223372036854775807)
+            while True:
+                changed = db.execute('''SELECT rowid,updated,data FROM releases
+                    WHERE (updated,rowid)>(?,?) AND updated<=?
+                    ORDER BY updated,rowid LIMIT 128''', (*cursor,timestamp)).fetchall()
+                if not changed:
+                    break
+                for row in changed:
+                    item = json.loads(row['data'])
+                    if item['provider'] in self.catalog.config['providers'] and self.catalog.enabled(item):
+                        self.enqueue(db, 'detail', item['provider'], {'release': item['id']})
+                db.commit()
+                cursor = changed[-1]['updated'],changed[-1]['rowid']
             db.execute("INSERT OR REPLACE INTO sync_state VALUES ('seed-updated-051',?)", (str(timestamp),))
             if not db.execute("SELECT 1 FROM sync_state WHERE key='video-roots-051'").fetchone():
                 db.execute("UPDATE sync_jobs SET completed=0,due=0 WHERE kind='archive' AND json_extract(payload,'$.path')='/forum/index.php'")
@@ -52,7 +64,7 @@ class Synchronizer:
             files = db.execute('SELECT count(*) files,count(DISTINCT release) releases FROM source_files').fetchone()
             images = dict(db.execute('SELECT count(*) total,sum(completed>0) completed,sum(completed=0 AND attempts>0) retrying FROM image_jobs').fetchone())
             sources = dict(db.execute('SELECT count(*) total,sum(completed>0) completed,sum(completed=0 AND due<=?) ready,sum(completed=0 AND due>?) waiting,sum(completed=0 AND attempts>0) retrying FROM source_index_jobs', (time.time(),time.time())).fetchone())
-            sources['prepared']=db.execute('SELECT count(*) FROM source_prepared p JOIN source_index_jobs j ON j.release=p.release WHERE j.completed=0').fetchone()[0]
+            sources['prepared']=db.execute('SELECT count(*) FROM source_prepared p CROSS JOIN source_index_jobs j ON j.release=p.release WHERE j.completed=0').fetchone()[0]
             sources['needs_source']=sources['total']-(sources['completed'] or 0)-sources['prepared']
             rechecks = dict(db.execute("SELECT count(*) total,sum(checked>=requested) completed,sum(error<>'') retrying FROM identity_rechecks").fetchone())
             series_rechecks = dict(db.execute("SELECT count(*) total,coalesce(sum(checked>=requested),0) completed,coalesce(sum(error<>''),0) retrying FROM series_rechecks").fetchone())
@@ -84,11 +96,8 @@ class Synchronizer:
         with background_work('catalog'):
             return await self._step(only_provider)
 
-    async def _step(self, only_provider=None):
-        if tracker_control.paused():
-            return False
+    def _next_job(self, only_provider, turn):
         kinds = ('archive', 'detail', 'screenshots', 'search')
-        turn = self.provider_turns.get(only_provider, 0) if only_provider else self.turn
         job = None
         with self.store.connect() as db:
             first_pass = db.execute("SELECT 1 FROM sync_jobs WHERE kind='archive' AND completed=0 AND due<=?"+
@@ -104,14 +113,20 @@ class Synchronizer:
                     (' AND provider=?' if only_provider else '')+guest_filter+' ORDER BY (completed>0),due LIMIT 1',
                     ((kind, time.time(), only_provider) if only_provider else (kind, time.time()))+tuple(guest)).fetchone()
                 if job:
-                    next_turn = (turn+i+1)%len(kinds)
-                    if only_provider:
-                        self.provider_turns[only_provider] = next_turn
-                    else:
-                        self.turn = next_turn
-                    break
-        if not job:
+                    return job, (turn+i+1)%len(kinds)
+        return None, turn
+
+    async def _step(self, only_provider=None):
+        if tracker_control.paused():
             return False
+        turn = self.provider_turns.get(only_provider, 0) if only_provider else self.turn
+        job, next_turn = await asyncio.to_thread(self._next_job,only_provider,turn)
+        if not job or tracker_control.paused():
+            return False
+        if only_provider:
+            self.provider_turns[only_provider] = next_turn
+        else:
+            self.turn = next_turn
         provider, payload = job['provider'], json.loads(job['payload'])
         if provider not in self.catalog.config['providers']:
             with self.store.connect() as db:
@@ -174,9 +189,6 @@ class Synchronizer:
                 if job['kind'] == 'detail':
                     db.execute('UPDATE identity_rechecks SET error=? WHERE release=?', (type(error).__name__,payload['release']))
                     db.execute('UPDATE series_rechecks SET error=? WHERE release=?', (type(error).__name__,payload['release']))
-        if time.monotonic()-self.progress_at >= 10:
-            self.catalog.sync_status = self.progress()
-            self.progress_at = time.monotonic()
         return True
 
     async def run(self):
@@ -184,7 +196,7 @@ class Synchronizer:
             while True:
                 worked = await self.step(provider)
                 await asyncio.sleep(.1 if worked else 1)
-        self.seed()
+        await asyncio.to_thread(self.seed)
         tasks = [asyncio.create_task(worker(p)) for p in self.catalog.config['providers']]
         try:
             seeded = time.monotonic()
@@ -192,9 +204,9 @@ class Synchronizer:
                 for task in tasks:
                     if task.done(): task.result()
                 if time.monotonic()-seeded > 300:
-                    self.seed(); seeded = time.monotonic()
-                if time.monotonic()-self.progress_at >= 10:
-                    self.catalog.sync_status = self.progress()
+                    await asyncio.to_thread(self.seed); seeded = time.monotonic()
+                if not self.progress_at or time.monotonic()-self.progress_at >= 60:
+                    self.catalog.sync_status = await asyncio.to_thread(self.progress)
                     self.progress_at = time.monotonic()
                 await asyncio.sleep(1)
         finally:

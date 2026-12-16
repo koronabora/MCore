@@ -14,6 +14,7 @@ class SourceIndex:
         self.concurrency = concurrency
         self.preparation_concurrency = min(concurrency,preparation_concurrency)
         self.requested = {}
+        self.magnet_cursor = ''
         self.providers = getattr(catalog, 'config', {}).get('providers', [])
 
     def schedule(self, releases):
@@ -29,6 +30,30 @@ class SourceIndex:
                     delay = min(86400, 300*2**min(max(0, row['attempts']-1), 9))
                     if not row['completed'] and row['attempts'] and row['due']-delay <= now-300:
                         db.execute('UPDATE source_index_jobs SET due=min(due,?) WHERE release=?', (now, release['id']))
+
+    def _frontier(self, now, requested):
+        with self.store.connect() as db:
+            row = db.execute("SELECT value FROM sync_state WHERE key='source-provider-backoff'").fetchone()
+            backoff = {p:v for p,v in (json.loads(row['value']) if row else {}).items() if v['until']>now}
+            # Start with the small prepared set, not every unfinished job.
+            prepared = db.execute('''SELECT j.*,p.torrent AS prepared_torrent
+                FROM source_prepared p CROSS JOIN source_index_jobs j ON j.release=p.release
+                WHERE j.completed=0 AND j.due<=? ORDER BY j.due''',(now,)).fetchall()
+            candidates = {r['release']:r for r in prepared[:max(128,self.concurrency+self.preparation_concurrency)]}
+            for provider in self.providers or [None]:
+                if provider in backoff:
+                    continue
+                condition = " AND substr(j.release,1,instr(j.release,':')-1)=?" if provider else ''
+                index = ' INDEXED BY source_provider_due' if provider else ''
+                for r in db.execute('SELECT j.*,NULL AS prepared_torrent FROM source_index_jobs j' + index +
+                        ' WHERE j.completed=0 AND j.due<=?' + condition + '''
+                        AND NOT EXISTS (SELECT 1 FROM source_prepared p WHERE p.release=j.release)
+                        ORDER BY j.due LIMIT 128''',(now,provider) if provider else (now,)):
+                    candidates[r['release']] = r
+            if requested:
+                for r in db.execute('SELECT j.*,p.torrent AS prepared_torrent FROM source_index_jobs j LEFT JOIN source_prepared p ON p.release=j.release WHERE j.completed=0 AND j.due<=? AND j.release IN ('+','.join('?' for _ in requested)+')', (now,*requested)):
+                    candidates[r['release']] = r
+            return backoff, len(prepared), list(candidates.values())
 
     async def run(self):
         active, preparing = {}, {}
@@ -48,28 +73,10 @@ class SourceIndex:
                 if now-local_scan >= 1 and hasattr(self.torrents, 'add'):
                     await self.prepare_known(set(active)|set(preparing))
                     local_scan = now
-                with self.store.connect() as db:
-                    backoff_row=db.execute("SELECT value FROM sync_state WHERE key='source-provider-backoff'").fetchone()
-                    source_backoff={p:v for p,v in (json.loads(backoff_row['value']) if backoff_row else {}).items() if v['until']>now}
-                    prepared_count=db.execute('''SELECT count(*) FROM source_prepared p CROSS JOIN source_index_jobs j
-                        ON j.release=p.release WHERE j.completed=0 AND j.due<=?''',(now,)).fetchone()[0]
-                    candidates = {}
-                    # Separate bounded frontiers prevent a large peer-wait queue
-                    # from hiding unprepared releases (and vice versa).
-                    for ready in (True,False):
-                        for provider in ([None] if ready or not self.providers else self.providers):
-                            bounds = ' AND j.release>=? AND j.release<?' if provider else ''
-                            params = (now,int(ready),*((provider+':',provider+';') if provider else ()),
-                                      max(128,self.concurrency+self.preparation_concurrency) if ready else 128)
-                            for r in db.execute('''SELECT j.*,p.torrent AS prepared_torrent FROM source_index_jobs j
-                                LEFT JOIN source_prepared p ON p.release=j.release WHERE j.completed=0 AND j.due<=?
-                                AND (p.release IS NOT NULL)=?'''+bounds+' ORDER BY j.due LIMIT ?',params):
-                                candidates[r['release']]=r
-                    requested = [rid for rid, value in self.requested.items() if value[0] > now-300]
-                    if requested:
-                        for row in db.execute('SELECT j.*,p.torrent AS prepared_torrent FROM source_index_jobs j LEFT JOIN source_prepared p ON p.release=j.release WHERE j.completed=0 AND j.due<=? AND j.release IN ('+','.join('?' for _ in requested)+')', (now,*requested)):
-                            candidates[row['release']] = row
-                    rows = list(candidates.values())
+                requested = [rid for rid, value in self.requested.items() if value[0] > now-300]
+                source_backoff, prepared_count, rows = await asyncio.to_thread(self._frontier,now,requested)
+                if tracker_control.paused():
+                    continue
                 def priority(row):
                     requested, seeds = self.requested.get(row['release'], (0, 0))
                     return (requested <= now-300, -seeds if requested > now-300 else 0, row['due'])
@@ -129,20 +136,31 @@ class SourceIndex:
                 db.execute('UPDATE source_index_jobs SET attempts=attempts+1,due=?,error=? WHERE release=?',
                     (time.time()+min(86400,300*2**min(job['attempts'],9)),str(error)[:200] or type(error).__name__,job['release']))
 
-    async def prepare_known(self, busy):
-        """Feed saved magnets directly; slow website lookups cannot hide them."""
+    def _known_page(self, cursor):
         with self.store.connect() as db:
             ready = db.execute('''SELECT count(*) FROM source_prepared p CROSS JOIN source_index_jobs j
                 ON j.release=p.release WHERE j.completed=0 AND j.due<=?''',(time.time(),)).fetchone()[0]
             capacity = min(32, max(0, self.concurrency-ready))
-            if not capacity: return
+            if not capacity: return 0, [], cursor
+            # Page the partial index itself, even when every magnet is already indexed.
+            page = db.execute('''SELECT id FROM releases INDEXED BY releases_magnet_ready
+                WHERE id>? AND substr(json_extract(data,'$.magnet'),1,7)='magnet:'
+                ORDER BY id LIMIT 512''',(cursor,)).fetchall()
+            if not page: return capacity, [], ''
             rows = db.execute('''SELECT j.*,r.data FROM releases r INDEXED BY releases_magnet_ready
-                JOIN source_index_jobs j ON r.id=j.release LEFT JOIN source_prepared p ON p.release=j.release
-                WHERE j.completed=0 AND j.due<=? AND p.release IS NULL
-                AND substr(json_extract(r.data,'$.magnet'),1,7)='magnet:' LIMIT ?''',
-                (time.time(),capacity+self.preparation_concurrency)).fetchall()
+                CROSS JOIN source_index_jobs j ON r.id=j.release LEFT JOIN source_prepared p ON p.release=j.release
+                WHERE r.id>? AND r.id<=? AND j.completed=0 AND j.due<=? AND p.release IS NULL
+                AND substr(json_extract(r.data,'$.magnet'),1,7)='magnet:' ORDER BY r.id LIMIT ?''',
+                (cursor,page[-1][0],time.time(),capacity+self.preparation_concurrency)).fetchall()
+            return capacity, rows, page[-1][0] if len(page)==512 else ''
+
+    async def prepare_known(self, busy):
+        """Feed saved magnets directly; slow website lookups cannot hide them."""
+        capacity, rows, cursor = await asyncio.to_thread(self._known_page,self.magnet_cursor)
+        self.magnet_cursor = cursor
         count = 0
         for row in rows:
+            if tracker_control.paused(): break
             if row['release'] in busy: continue
             key = None
             try:
@@ -156,7 +174,9 @@ class SourceIndex:
             finally:
                 if key: self.torrents.release_metadata(key)
             count += 1
-            if count >= capacity: break
+            if count >= capacity:
+                self.magnet_cursor = row['release']
+                break
 
     async def prepare(self,job):
         """Only this stage may use start/Jackett; existing shared gates still apply."""
