@@ -3,6 +3,7 @@ import asyncio
 import re
 from urllib.parse import urlparse, parse_qs
 from bs4 import BeautifulSoup
+from . import rt_sections
 
 
 def parse(provider, html, path):
@@ -51,10 +52,8 @@ def parse(provider, html, path):
                 raise ValueError('RuTracker archive unavailable')
             forums = soup.select('.forumlink a[href]')
         for a in forums:
-            if re.search(r'(?i)помощ|обсуж|^звуковые дорожки|^авторский перевод|^закадровый перевод|заявк|предложен|подборки ссылок|акт[её]р|режисс[её]р|саундтрек|озвуч', a.get_text()):
-                continue
             match = re.search(r'viewforum\.php\?f=(\d+)', a['href'])
-            if match:
+            if match and rt_sections.allowed(match[1],a.get_text()):
                 links.add('/forum/viewforum.php?f='+match[1])
         for a in soup.select('a.torTopic[href]'):
             match = re.search(r'\bt=(\d+)', a['href'])
@@ -98,7 +97,7 @@ def sections(provider, html, path):
                 continue
             category=link.find_parent(id=re.compile(r'^c-\d+$'))
             title=link.get_text('',strip=True)
-            if re.search(r'(?i)помощ|обсуж|^переводы:|^звуковые дорожки|^авторский перевод|^закадровый перевод|заявк|предложен|подборки ссылок|акт[её]р|режисс[её]р|саундтрек|озвуч',title):
+            if not rt_sections.allowed(match[1],title):
                 continue
             serial=bool(category and category.get('id')=='c-18' or re.search(r'(?i)сериал|аниме|мультфильм|мультсериал',title))
             found.append(dict(path='/forum/viewforum.php?f='+match[1],title=title,series=serial))
@@ -112,5 +111,9 @@ async def page(metadata, provider, path, include_sections=False):
     html = await metadata.html(provider, path)
     def extract():
         result = parse(provider, html, path)
+        if provider=='rutracker':
+            # Sticky rules and discussion topics also carry the torTopic class.
+            rows,links=result
+            result=([r for r in rows if any(r.get(k) for k in ('Size','Seeds','Peers','Magnet'))],links)
         return (*result, sections(provider,html,path)) if include_sections else result
     return await asyncio.to_thread(extract)

@@ -4,7 +4,7 @@ import hashlib
 import json
 import time
 import httpx
-from . import archive, tracker_control
+from . import archive, tracker_control, rt_sections
 from .jackett_gate import Deferred
 from .priority import background_work
 
@@ -36,6 +36,11 @@ class Synchronizer:
                     paths = [f'/browse.php?c={c}&page=0' for c in (1001, 1002, 1003, 1006, 1)] if provider == 'kinozal' else ['/forum/index.php']
                     for path in paths:
                         self.enqueue(db, 'archive', provider, {'path': path})
+                    if provider=='rutracker':
+                        self.enqueue(db,'tree',provider,{})
+                        for fid in sorted(rt_sections.ANCHORS):
+                            self.enqueue(db,'archive',provider,{'path':'/forum/viewforum.php?f='+fid})
+                        rt_sections.spread_empty(db)
             db.commit()
             since = db.execute("SELECT value FROM sync_state WHERE key='seed-updated-051'").fetchone()
             timestamp = time.time()
@@ -78,6 +83,7 @@ class Synchronizer:
             rechecks = dict(db.execute("SELECT count(*) total,sum(checked>=requested) completed,sum(error<>'') retrying FROM identity_rechecks").fetchone())
             series_rechecks = dict(db.execute("SELECT count(*) total,coalesce(sum(checked>=requested),0) completed,coalesce(sum(error<>''),0) retrying FROM series_rechecks").fetchone())
             section_names = {(r['provider'],r['section']):dict(r) for r in db.execute('SELECT * FROM archive_sections')}
+            tree = db.execute("SELECT value FROM sync_state WHERE key='rt-tree'").fetchone()
             providers = [dict(r) for r in db.execute("SELECT provider,releases FROM provider_totals WHERE releases>0 ORDER BY provider")]
             pages = db.execute("SELECT provider,payload,completed,attempts,error,due FROM sync_jobs WHERE kind='archive'").fetchall()
             seen = {(r['provider'],r['section']):r['total'] for r in db.execute('SELECT provider,section,count(*) total FROM archive_seen GROUP BY provider,section')}
@@ -99,6 +105,7 @@ class Synchronizer:
             entry['discovered_pages_visited'] = entry['pending_first_pass']==0 and entry['retrying']==0
         return {'known_releases': known, 'last_success': last, 'jobs': [dict(r) for r in rows], 'interval_seconds': self.catalog.config['sync_seconds'],
                 'file_index': dict(files), 'image_cache': images, 'source_jobs': sources, 'identity_rechecks': rechecks, 'series_rechecks': series_rechecks, 'providers': providers, 'sections': list(sections.values()),
+                'rutracker_tree': json.loads(tree[0]) if tree else None,
                 'coverage_note': 'Counts cover discovered pages, not a claim that every tracker release is indexed.'}
 
     async def step(self, only_provider=None):
@@ -116,10 +123,20 @@ class Synchronizer:
             kinds = ('search',)
         job = None
         with self.store.connect() as db:
+            if only_provider=='rutracker' and len(kinds)>1 and self.catalog.config.get('archive_enabled',True):
+                tree=db.execute("SELECT * FROM sync_jobs WHERE kind='tree' AND provider='rutracker' AND due<=? LIMIT 1",
+                                (time.time(),)).fetchone()
+                if tree:
+                    return tree,turn
             first_pass = db.execute("SELECT 1 FROM sync_jobs WHERE kind='archive' AND completed=0 AND due<=?"+
                 (' AND provider=?' if only_provider else '')+' LIMIT 1',
                 (time.time(),only_provider) if only_provider else (time.time(),)).fetchone()
-            if first_pass and len(kinds)>1:
+            if only_provider=='rutracker' and len(kinds)>1:
+                # Detail responses feed both cached descriptions and the local
+                # magnet indexer. Keep source admission independent and fair.
+                kinds = (('archive','detail','archive','detail','archive','search','screenshots') if first_pass
+                         else ('archive','detail','detail','search','detail','screenshots'))
+            elif first_pass and len(kinds)>1:
                 kinds = ('archive', 'archive', 'detail', 'archive', 'archive', 'screenshots', 'archive', 'search')
             for i in range(len(kinds)):
                 kind = kinds[(turn+i)%len(kinds)]
@@ -167,11 +184,17 @@ class Synchronizer:
                 db.execute('DELETE FROM sync_jobs WHERE id=?', (job['id'],))
             return True
         try:
-            if job['kind'] == 'search':
+            interval=self.catalog.config['sync_seconds']
+            if job['kind']=='tree':
+                raw=await self.catalog.metadata.forum_tree()
+                await asyncio.to_thread(rt_sections.update_tree,self.store,self.enqueue,raw)
+                interval=max(interval,86400)
+            elif job['kind'] == 'search':
                 error = await self.catalog.provider_search(provider, payload['query'])
                 if error:
                     raise ValueError('Provider unavailable')
             elif job['kind'] == 'detail':
+                interval=max(86400,interval)
                 item = await self.catalog.detail(payload['release'])
                 if item and item.get('metadata_at', 0) < time.time()-86400+901 and self.catalog.jackett:
                     raise ValueError('Detail temporarily unavailable')
@@ -209,8 +232,9 @@ class Synchronizer:
                     db.execute('INSERT OR REPLACE INTO sync_state VALUES (?,?)', ('page:'+provider+payload['path'], fingerprint))
                     for path in links:
                         self.enqueue(db, 'archive', provider, {'path': path}, time.time()+self.catalog.config.get('sync_request_delay', 3))
+                    if provider=='rutracker' and rt_sections.slow_section(db,archive.section(provider,payload['path'])):
+                        interval=max(interval,rt_sections.WEEK)
             with self.store.connect() as db:
-                interval = max(86400,self.catalog.config['sync_seconds']) if job['kind']=='detail' else self.catalog.config['sync_seconds']
                 db.execute("UPDATE sync_jobs SET completed=?,due=?,attempts=0,error='' WHERE id=?", (time.time(), time.time()+interval, job['id']))
         except (ValueError, OSError, TimeoutError, KeyError, RuntimeError, httpx.HTTPError) as error:
             if isinstance(error, (tracker_control.TrackerPaused, Deferred)) or tracker_control.paused():

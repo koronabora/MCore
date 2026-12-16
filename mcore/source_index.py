@@ -148,27 +148,40 @@ class SourceIndex:
                 db.execute('UPDATE source_index_jobs SET attempts=attempts+1,due=?,error=? WHERE release=?',
                     (time.time()+min(86400,300*2**min(job['attempts'],9)),str(error)[:200] or type(error).__name__,job['release']))
 
-    def _known_page(self, cursor):
+    def _known_page(self, cursor, fresh=()):
         with self.store.connect() as db:
             ready = db.execute('''SELECT count(*) FROM source_prepared p CROSS JOIN source_index_jobs j
                 ON j.release=p.release WHERE j.completed=0 AND j.due<=?''',(time.time(),)).fetchone()[0]
             capacity = min(32, max(0, self.concurrency-ready))
             if not capacity: return 0, [], cursor
+            # Use newly discovered magnets on the next pass, rather than waiting
+            # for a full catalog sweep. Always re-read identity and retry deadlines.
+            recent = []
+            if fresh:
+                recent = db.execute('''SELECT j.*,r.data FROM json_each(?) h
+                    CROSS JOIN releases r ON r.id=h.value CROSS JOIN source_index_jobs j ON j.release=r.id
+                    LEFT JOIN source_prepared p ON p.release=j.release
+                    WHERE j.completed=0 AND j.due<=? AND p.release IS NULL
+                    AND substr(json_extract(r.data,'$.magnet'),1,7)='magnet:' LIMIT ?''',
+                    (json.dumps(fresh),time.time(),capacity//2)).fetchall()
             # Page the partial index itself, even when every magnet is already indexed.
             page = db.execute('''SELECT id FROM releases INDEXED BY releases_magnet_ready
                 WHERE id>? AND substr(json_extract(data,'$.magnet'),1,7)='magnet:'
                 ORDER BY id LIMIT 512''',(cursor,)).fetchall()
-            if not page: return capacity, [], ''
+            if not page: return capacity, recent, ''
             rows = db.execute('''SELECT j.*,r.data FROM releases r INDEXED BY releases_magnet_ready
                 CROSS JOIN source_index_jobs j ON r.id=j.release LEFT JOIN source_prepared p ON p.release=j.release
                 WHERE r.id>? AND r.id<=? AND j.completed=0 AND j.due<=? AND p.release IS NULL
                 AND substr(json_extract(r.data,'$.magnet'),1,7)='magnet:' ORDER BY r.id LIMIT ?''',
                 (cursor,page[-1][0],time.time(),capacity+self.preparation_concurrency)).fetchall()
-            return capacity, rows, page[-1][0] if len(page)==512 else ''
+            ids={r['release'] for r in recent}
+            return capacity, recent+[r for r in rows if r['release'] not in ids], page[-1][0] if len(page)==512 else ''
 
     async def prepare_known(self, busy):
         """Feed saved magnets directly; slow website lookups cannot hide them."""
-        capacity, rows, cursor = await asyncio.to_thread(self._known_page,self.magnet_cursor)
+        hints=getattr(self.catalog,'fresh_magnets',None)
+        fresh=list(dict.fromkeys(hints.popleft() for _ in range(min(16,len(hints))))) if hints else []
+        capacity, rows, cursor = await asyncio.to_thread(self._known_page,self.magnet_cursor,fresh)
         self.magnet_cursor = cursor
         count = 0
         for row in rows:

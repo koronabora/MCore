@@ -1,4 +1,5 @@
 import asyncio
+from collections import deque
 from contextlib import nullcontext
 import hashlib
 import json
@@ -13,7 +14,7 @@ from .metadata import Metadata, clean_description
 from .images import ImageCache
 from .identity import compatible, event_key, identity_name
 from .relocation import moved
-from . import episodes, series_numbering, tracker_control
+from . import episodes, series_numbering, tracker_control, rt_sections
 from .jackett_gate import Deferred
 
 log = logging.getLogger(__name__)
@@ -113,6 +114,7 @@ class Catalog:
         self.client = httpx.AsyncClient(base_url=config['torapi_url'], timeout=35, trust_env=False)
         self.limit = asyncio.Semaphore(4)
         self.sync_status = {}
+        self.fresh_magnets = deque(maxlen=256)
         self.jackett = Jackett(config['jackett'] | ({'state_dir':config['state_dir']} if config.get('state_dir') else {})) if config.get('jackett') else None
         self.metadata = Metadata(config['jackett'] | ({'state_dir':config['state_dir']} if config.get('state_dir') else {})) if self.jackett else None
         self.detail_locks = {}
@@ -381,17 +383,20 @@ class Catalog:
         query_key = title_key(query)
         query_words = query_key.split()
         with self.store.connect() as db:
+            def visible(sql,args=()):
+                rows=db.execute(sql,args).fetchall()
+                return rt_sections.visible_rows(db,rows) if rows and 'rutracker' in self.config['providers'] else rows
             if query_words:
                 match = ' AND '.join('"'+word+'"*' for word in query_words)
-                rows = db.execute('SELECT data FROM releases WHERE id IN (SELECT release FROM release_search WHERE release_search MATCH ?) ORDER BY updated DESC', (match,)).fetchall()
+                rows = visible('SELECT id,data FROM releases WHERE id IN (SELECT release FROM release_search WHERE release_search MATCH ?) ORDER BY updated DESC', (match,))
                 # Keep fuzzy matching for misspellings, but avoid parsing the entire catalog for normal searches.
                 if not rows:
                     # Restrict typo recovery to indexed title tokens, including
                     # one edit near the beginning, without materialising all releases.
                     ids = self._fuzzy_ids(db,query_key)
-                    rows = db.execute('SELECT data FROM releases WHERE id IN ('+(','.join('?' for _ in ids) or 'NULL')+') ORDER BY updated DESC', ids).fetchall()
+                    rows = visible('SELECT id,data FROM releases WHERE id IN ('+(','.join('?' for _ in ids) or 'NULL')+') ORDER BY updated DESC', ids)
             else:
-                rows = db.execute('SELECT data FROM releases ORDER BY updated DESC LIMIT 2000').fetchall()
+                rows = visible('SELECT id,data FROM releases ORDER BY updated DESC LIMIT 2000')
         grouped = {}
         for row in rows:
             item = json.loads(row['data'])
@@ -513,6 +518,8 @@ class Catalog:
         item['metadata_at'] = time.time()
         item['detail_verified'] = True
         self.put(item)
+        if (item.get('magnet') or '').startswith('magnet:'):
+            self.fresh_magnets.append(rid)
         return item
 
     async def detail(self, rid):

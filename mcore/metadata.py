@@ -133,8 +133,14 @@ class Metadata:
             return await self.routes[provider].html(provider, path)
         return await self.gate.run(provider, lambda: self._html(provider, path))
 
+    async def forum_tree(self):
+        route = self.routes.get('rutracker',self)
+        return await route.gate.run('rutracker',lambda: route._request_html('https://api.rutracker.cc/v1/static/cat_forum_tree'))
+
     async def _html(self, provider, path):
-        url = self.sites[provider] + path
+        return await self._request_html(self.sites[provider]+path)
+
+    async def _request_html(self, url):
         async with self.limit:
             tracker_control.check()
             if time.monotonic() < self.retry_at:
