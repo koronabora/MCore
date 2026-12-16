@@ -121,8 +121,12 @@ class Catalog:
         self.search_refresh = {}
         self.images = ImageCache(store)
         with store.connect() as db:
-            existing = [json.loads(row['data']) for row in db.execute('SELECT data FROM releases')]
             recheck_images = not db.execute("SELECT 1 FROM sync_state WHERE key='lazy-images-057'").fetchone()
+            # put() maintains current rows and both queues transactionally. After the
+            # original backfill, only revisit legacy rows and newly enabled sources.
+            legacy = '' if recheck_images else """ WHERE json_extract(data,'$.parser_version') IS NOT 7
+                OR NOT EXISTS (SELECT 1 FROM source_index_jobs j WHERE j.release=releases.id)"""
+            existing = [json.loads(row['data']) for row in db.execute('SELECT data FROM releases'+legacy)]
             image_rechecks = {old['id'] for old in existing if recheck_images and old['provider'] == 'rutracker'
                               and old.get('detail_verified') and not old.get('poster') and not old.get('screenshots')}
             if image_rechecks:
@@ -168,7 +172,8 @@ class Catalog:
                 db.execute("INSERT INTO sync_state VALUES ('search-index-051','done')")
             # Backfill the durable metadata queue, including releases never opened by a user.
             db.execute("INSERT OR IGNORE INTO sync_state VALUES ('lazy-images-057','done')")
-            for row in db.execute('SELECT data FROM releases').fetchall():
+            missing = '' if recheck_images else ' WHERE NOT EXISTS (SELECT 1 FROM source_index_jobs j WHERE j.release=releases.id)'
+            for row in db.execute('SELECT data FROM releases'+missing):
                 item = json.loads(row['data'])
                 if self.enabled(item):
                     self.images.enqueue(item, db)
