@@ -85,3 +85,30 @@ def test_recent_magnets_do_not_skip_retry_deadlines_or_backlog(tmp_path):
     index=SourceIndex(store,None,None,None)
     _,rows,_=index._known_page('',['b','c','d'])
     assert [r['release'] for r in rows]==['b','a']
+
+
+def test_partial_archive_replay_keeps_inventory_and_queue_consistent(tmp_path):
+    async def run():
+        store=Store(tmp_path)
+        catalog=Catalog(store,{'providers':['rutracker'],'torapi_url':'http://localhost:1'})
+        sync=Synchronizer(catalog)
+        rows=[{'Id':str(i),'Title':f'Премьера {i} (2024)'} for i in range(13)]
+        original=catalog.put
+        def fail(item,db):
+            if item['id']=='rutracker:7':
+                raise ValueError('interrupted')
+            original(item,db)
+        try:
+            catalog.put=fail
+            with pytest.raises(ValueError):
+                await sync._store_rows('rutracker','forum:1574',rows)
+            with store.connect() as db:
+                assert db.execute('SELECT count(*) FROM archive_seen').fetchone()[0]==5
+            catalog.put=original
+            await sync._store_rows('rutracker','forum:1574',rows)
+            with store.connect() as db:
+                for table in ('releases','archive_seen','source_index_jobs','sync_jobs'):
+                    assert db.execute(f'SELECT count(*) FROM {table}').fetchone()[0]==len(rows)
+        finally:
+            await catalog.close()
+    asyncio.run(run())

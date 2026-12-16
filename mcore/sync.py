@@ -112,6 +112,21 @@ class Synchronizer:
         with background_work('catalog'):
             return await self._step(only_provider)
 
+    async def _store_rows(self, provider, section, rows):
+        """Yield between short transactions. A partial page is safe to replay."""
+        from .catalog import normalize
+        items = await asyncio.to_thread(lambda: [normalize(provider,row) for row in rows])
+        for offset in range(0,len(items),5):
+            with self.store.connect() as db:
+                for item in items[offset:offset+5]:
+                    if item:
+                        self.catalog.put(item,db)
+                        db.execute('INSERT OR REPLACE INTO archive_seen VALUES (?,?,?,?)',
+                                   (provider,section,item['id'],time.time()))
+                        self.enqueue(db,'detail',provider,{'release':item['id']})
+            # Never keep the SQLite write lock across a scheduling point.
+            await asyncio.sleep(0)
+
     def _next_job(self, only_provider, turn):
         kinds = ('archive', 'detail', 'screenshots', 'search')
         cooling = getattr(getattr(self.catalog,'metadata',None),'cooling_down',None)
@@ -210,10 +225,11 @@ class Synchronizer:
                 await self.catalog.refresh_screenshots(payload['release'])
             else:
                 rows, links, sections = await archive.page(self.catalog.metadata, provider, payload['path'], include_sections=True)
-                from .catalog import normalize
+                section=archive.section(provider,payload['path'])
+                await self._store_rows(provider,section,rows)
                 fingerprint = hashlib.sha256(json.dumps([r['Id'] for r in rows]).encode()).hexdigest()
                 with self.store.connect() as db:
-                    parent=db.execute('SELECT series FROM archive_sections WHERE provider=? AND section=?',(provider,archive.section(provider,payload['path']))).fetchone()
+                    parent=db.execute('SELECT series FROM archive_sections WHERE provider=? AND section=?',(provider,section)).fetchone()
                     for entry in sections:
                         serial=bool(entry['series'] or parent and parent['series'])
                         db.execute('''INSERT INTO archive_sections VALUES (?,?,?,?,?,?) ON CONFLICT(provider,section)
@@ -223,16 +239,10 @@ class Synchronizer:
                             self.enqueue(db,'archive',provider,{'path':entry['path']})
                     if rows:
                         db.execute('INSERT OR IGNORE INTO sync_state VALUES (?,?)', ('fingerprint:'+provider+fingerprint, payload['path']))
-                    for row in rows:
-                        item = normalize(provider, row)
-                        if item:
-                            self.catalog.put(item, db)
-                            db.execute('INSERT OR REPLACE INTO archive_seen VALUES (?,?,?,?)', (provider,archive.section(provider,payload['path']),item['id'],time.time()))
-                            self.enqueue(db, 'detail', provider, {'release': item['id']})
                     db.execute('INSERT OR REPLACE INTO sync_state VALUES (?,?)', ('page:'+provider+payload['path'], fingerprint))
                     for path in links:
                         self.enqueue(db, 'archive', provider, {'path': path}, time.time()+self.catalog.config.get('sync_request_delay', 3))
-                    if provider=='rutracker' and rt_sections.slow_section(db,archive.section(provider,payload['path'])):
+                    if provider=='rutracker' and rt_sections.slow_section(db,section):
                         interval=max(interval,rt_sections.WEEK)
             with self.store.connect() as db:
                 db.execute("UPDATE sync_jobs SET completed=?,due=?,attempts=0,error='' WHERE id=?", (time.time(), time.time()+interval, job['id']))
