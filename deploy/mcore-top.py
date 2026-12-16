@@ -195,14 +195,22 @@ def queue_activity(database, now):
         db.execute('BEGIN')
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         rows = []
-        if 'sync_jobs' in tables:
+        fast = 'queue_totals' in tables
+        if fast:
+            try:
+                from mcore.queue_stats import current
+            except ImportError:  # standalone console outside the service's PYTHONPATH
+                fast = False
+        if fast:
+            rows = current(db,now)
+        if not fast and 'sync_jobs' in tables:
             for r in db.execute('''SELECT kind,count(*) total,
                     sum(completed=0 OR due<=?) pending,sum(due<=?) ready,
                     sum(attempts>0) retrying,sum(completed>?) success_hour,max(completed) last_success
                     FROM sync_jobs GROUP BY kind''',(now,now,now-3600)):
                 rows.append(dict(r))
         for table,kind in (('source_index_jobs','files'),('image_jobs',None)):
-            if table not in tables:
+            if fast or table not in tables:
                 continue
             group = 'kind' if kind is None else "'"+kind+"'"
             for r in db.execute(f'''SELECT {group} kind,count(*) total,sum(completed=0) pending,
@@ -212,7 +220,17 @@ def queue_activity(database, now):
         if 'identity_rechecks' in tables:
             checks = db.execute('SELECT * FROM identity_rechecks').fetchall()
             pending = [r for r in checks if r['checked']<r['requested']]
-            ready = {r[0] for r in db.execute("SELECT json_extract(payload,'$.release') FROM sync_jobs WHERE kind='detail' AND due<=?",(now,))} if pending else set()
+            if fast:
+                import hashlib
+                ready = set()
+                for check in pending:
+                    rid = check['release']
+                    provider = rid.partition(':')[0]
+                    key = hashlib.sha256(('detail'+provider+json.dumps({'release':rid})).encode()).hexdigest()
+                    if db.execute('SELECT 1 FROM sync_jobs WHERE id=? AND due<=?',(key,now)).fetchone():
+                        ready.add(rid)
+            else:
+                ready = {r[0] for r in db.execute("SELECT json_extract(payload,'$.release') FROM sync_jobs WHERE kind='detail' AND due<=?",(now,))} if pending else set()
             rows.append(dict(kind='recheck',total=len(checks),pending=len(pending),
                              ready=sum(r['release'] in ready for r in pending),retrying=sum(bool(r['error']) for r in pending),
                              success_hour=sum(r['checked']>=r['requested'] and r['checked']>now-3600 for r in checks),
@@ -220,7 +238,7 @@ def queue_activity(database, now):
         next_item = None
         if 'sync_jobs' in tables:
             r = db.execute('''SELECT json_extract(r.data,'$.title') title,j.provider FROM
-                (SELECT payload,provider FROM sync_jobs WHERE kind='detail' AND due<=? ORDER BY (completed>0),due LIMIT 1) j
+                (SELECT payload,provider FROM sync_jobs WHERE kind='detail' AND completed=0 AND due<=? ORDER BY due LIMIT 1) j
                 LEFT JOIN releases r ON r.id=json_extract(j.payload,'$.release')
                 ''',(now,)).fetchone()
             next_item = dict(r) if r else None

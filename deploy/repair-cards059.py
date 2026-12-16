@@ -130,13 +130,14 @@ with store.connect() as db:
         target = mapping[old['id']]
         item = corrected[old['id']]
         if any(old.get(k) != item.get(k) for k in ('series','season')):
-            files = db.execute('SELECT file,data FROM source_files WHERE release=?',(old['id'],)).fetchall()
+            from mcore.episodes import unpack_file, pack_file
+            files = db.execute('SELECT release,file,data FROM source_files WHERE release=?',(old['id'],)).fetchall()
             for row in files:
-                file = json.loads(row['data'])
+                file = unpack_file(row)
                 episode, season, number = identify(file['name'],item)
                 episode = episode or ('movie' if not item.get('series') and len(files)==1 else f"file:{file['torrent']}:{file['index']}")
                 file.update(episode=episode,season=season,number=number)
-                db.execute('UPDATE source_files SET data=? WHERE release=? AND file=?',(json.dumps(file),old['id'],row['file']))
+                db.execute('UPDATE source_files SET data=? WHERE release=? AND file=?',(pack_file(file),old['id'],row['file']))
                 db.execute('UPDATE episode_files SET episode=?,season=?,number=? WHERE release=? AND file=?',(episode,season,number,old['id'],row['file']))
         if old['movie'] != target:
             moved(db,old['id'],old['movie'],target)

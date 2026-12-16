@@ -62,6 +62,8 @@ class Store:
                 CREATE INDEX IF NOT EXISTS source_index_due ON source_index_jobs(completed,due);
                 CREATE INDEX IF NOT EXISTS source_provider_due ON source_index_jobs(substr(release,1,instr(release,':')-1),due)
                     WHERE completed=0;
+                CREATE INDEX IF NOT EXISTS source_retry_due ON source_index_jobs(substr(release,1,instr(release,':')-1),due)
+                    WHERE completed=0 AND attempts>0;
                 CREATE TABLE IF NOT EXISTS source_prepared (release TEXT PRIMARY KEY, torrent TEXT NOT NULL, prepared REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS source_resolution (release TEXT PRIMARY KEY, data TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS source_versions (release TEXT PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 0);
@@ -76,7 +78,21 @@ class Store:
                 CREATE TABLE IF NOT EXISTS external_episodes (movie TEXT, episode TEXT, external_id TEXT, season INTEGER, number INTEGER, PRIMARY KEY(movie,episode));
                 CREATE TABLE IF NOT EXISTS image_jobs (key TEXT PRIMARY KEY, url TEXT, kind TEXT, due REAL, attempts INTEGER DEFAULT 0, completed REAL DEFAULT 0, error TEXT DEFAULT '');
                 CREATE INDEX IF NOT EXISTS image_jobs_due ON image_jobs(completed,due);
+                CREATE INDEX IF NOT EXISTS image_kind_due ON image_jobs(kind,completed,due);
+                CREATE INDEX IF NOT EXISTS sync_retry_lane ON sync_jobs(provider,kind,due)
+                    WHERE completed=0 AND attempts>0;
+                CREATE INDEX IF NOT EXISTS sync_first_lane ON sync_jobs(provider,kind,due)
+                    WHERE completed=0 AND attempts=0;
+                CREATE INDEX IF NOT EXISTS sync_refresh_lane ON sync_jobs(provider,kind,due)
+                    WHERE completed>0;
+                CREATE INDEX IF NOT EXISTS image_retry_lane ON image_jobs(due) WHERE completed=0 AND attempts>0;
+                CREATE INDEX IF NOT EXISTS image_first_lane ON image_jobs(due) WHERE completed=0 AND attempts=0;
             ''')
+            from .queue_stats import install
+            if not any(r['name']=='provider_key' for r in db.execute('PRAGMA table_xinfo(releases)')):
+                db.execute("""ALTER TABLE releases ADD COLUMN provider_key TEXT
+                           GENERATED ALWAYS AS (json_extract(data,'$.provider')) VIRTUAL""")
+            install(db)
             columns = {r['name'] for r in db.execute('PRAGMA table_info(history)')}
             for name, kind in [('torrent', 'TEXT'), ('file', 'INTEGER')]:
                 if name not in columns:
@@ -85,6 +101,7 @@ class Store:
 
     def connect(self):
         db = sqlite3.connect(self.path, timeout=30, factory=Connection)
+        db.execute('PRAGMA recursive_triggers=ON')
         db.row_factory = sqlite3.Row
         return db
 

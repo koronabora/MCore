@@ -65,10 +65,10 @@ def save(store, release, torrent, manifest):
     from .media_sources import schedule as schedule_media
     schedule_media(store,release,torrent,manifest)
     data = dict(manifest, torrent=torrent, summary=describe(manifest))
-    raw = json.dumps(data, ensure_ascii=False, sort_keys=True)
+    raw = json.dumps(data, ensure_ascii=False, sort_keys=True,separators=(',',':'))
     with store.connect() as db:
         old = db.execute('SELECT data FROM torrent_manifests WHERE release=?', (release,)).fetchone()
-        if old and old['data'] == raw:
+        if old and (old['data'] == raw or json.loads(old['data']) == data):
             return
         db.execute('INSERT OR REPLACE INTO torrent_manifests VALUES (?,?,?,?)', (release,torrent,raw,time.time()))
         db.execute('INSERT INTO source_versions(release,revision) VALUES (?,1) ON CONFLICT(release) DO UPDATE SET revision=revision+1', (release,))

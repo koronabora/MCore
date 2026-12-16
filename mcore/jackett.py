@@ -5,7 +5,7 @@ import re
 import time
 import httpx
 from . import tracker_control
-from .jackett_gate import Gate, AuthRequired, is_auth
+from .jackett_gate import Gate, AuthRequired, Deferred, is_auth
 
 
 class Jackett:
@@ -112,6 +112,10 @@ class Jackett:
                         raise ValueError('Torrent metadata too large')
                     chunks.append(chunk)
                 content = b''.join(chunks)
+                if not content.startswith((b'd',b'magnet:?')):
+                    text = content[:65536].decode(errors='replace').lower()
+                    if 'вы использовали доступное вам количество торрент-файлов в сутки' in text:
+                        raise Deferred(86400,'quota')
                 if not response.is_success:
                     if is_auth(content[:32768].decode(errors='replace')):
                         raise AuthRequired('Jackett authentication required')

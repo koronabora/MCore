@@ -285,8 +285,9 @@ class Catalog:
                                          for r in db.execute('SELECT data FROM releases WHERE movie=? AND id<>?', (alias,item['id']))))]
             item['identity_version'] = 3
             item['description'] = clean_description(item.get('description', ''))
-            db.execute('INSERT OR REPLACE INTO releases VALUES (?,?,?,?)',
-                       (item['id'], item['movie'], json.dumps(item, ensure_ascii=False), time.time()))
+            db.execute('''INSERT INTO releases(id,movie,data,updated) VALUES (?,?,?,?)
+                ON CONFLICT(id) DO UPDATE SET movie=excluded.movie,data=excluded.data,updated=excluded.updated''',
+                       (item['id'], item['movie'], json.dumps(item, ensure_ascii=False,separators=(',',':')), time.time()))
             if prior and old['movie'] != item['movie']:
                 moved(db, item['id'], old['movie'], item['movie'])
             self.images.enqueue(item, db)
@@ -348,6 +349,34 @@ class Catalog:
     def search_terms(item):
         return title_key(' '.join(item.get('title_aliases', [])+[item['title']]+item.get('search_queries', [])))
 
+    @staticmethod
+    def _fuzzy_ids(db, query):
+        from rapidfuzz.distance import DamerauLevenshtein
+        words = sorted(set(query.split()), key=lambda w:(-len(w),w))[:5]
+        db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS temp.words USING fts5vocab(main,release_search,'row')")
+        tokens = set(words)
+        for word in words[:2]:
+            if len(word)<3:
+                continue
+            prefix = word[:2]
+            for term, in db.execute('SELECT term FROM words WHERE term>=? AND term<? LIMIT 12000',
+                                    (prefix,prefix+'\U0010ffff')):
+                if DamerauLevenshtein.distance(term,word,score_cutoff=1)<=1:
+                    tokens.add(term)
+            # Include a typo in the first letter without scanning the vocabulary.
+            alphabet = 'абвгдежзийклмнопрстуфхцчшщъыьэюя' if 'а'<=word[-1]<='я' else 'abcdefghijklmnopqrstuvwxyz'
+            variants = [letter+word[1:] for letter in alphabet]+[word[1:],word[1]+word[0]+word[2:]]
+            tokens.update(r[0] for r in db.execute('SELECT term FROM words WHERE term IN ('+
+                          ','.join('?' for _ in variants)+')',variants))
+        ids = []
+        match = ' OR '.join('"'+w+'"' for w in sorted(tokens))
+        for row in db.execute('SELECT release,terms FROM release_search WHERE release_search MATCH ? LIMIT 8000',(match,)):
+            if WRatio(query,row['terms'],score_cutoff=75):
+                ids.append(row['release'])
+                if len(ids)==2000:
+                    break
+        return ids
+
     def movies(self, query=''):
         query_key = title_key(query)
         query_words = query_key.split()
@@ -357,8 +386,9 @@ class Catalog:
                 rows = db.execute('SELECT data FROM releases WHERE id IN (SELECT release FROM release_search WHERE release_search MATCH ?) ORDER BY updated DESC', (match,)).fetchall()
                 # Keep fuzzy matching for misspellings, but avoid parsing the entire catalog for normal searches.
                 if not rows:
-                    candidates = db.execute('SELECT release,terms FROM release_search').fetchall()
-                    ids = [r['release'] for r in candidates if WRatio(query_key,r['terms']) >= 75][:2000]
+                    # Restrict typo recovery to indexed title tokens, including
+                    # one edit near the beginning, without materialising all releases.
+                    ids = self._fuzzy_ids(db,query_key)
                     rows = db.execute('SELECT data FROM releases WHERE id IN ('+(','.join('?' for _ in ids) or 'NULL')+') ORDER BY updated DESC', ids).fetchall()
             else:
                 rows = db.execute('SELECT data FROM releases ORDER BY updated DESC LIMIT 2000').fetchall()

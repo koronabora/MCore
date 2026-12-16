@@ -9,6 +9,41 @@ from contextlib import contextmanager
 from .jackett_gate import Deferred
 
 
+def source_hold(store, provider, failure=None):
+    """Persist only source-acquisition holds; searches and public pages are independent."""
+    if not store:
+        return
+    now = time.time()
+    with store.connect() as db:
+        if failure is not None:
+            db.execute('BEGIN IMMEDIATE')
+        row = db.execute("SELECT value FROM sync_state WHERE key='source-provider-backoff'").fetchone()
+        holds = json.loads(row[0]) if row else {}
+        hold = holds.get(provider,{})
+        if failure is not None:
+            if hold.get('until',0)>now:
+                raise Deferred(hold['until']-now,'quota' if 'quota' in hold['reason'].lower() else 'source_unavailable')
+            if not failure:
+                holds.pop(provider,None)
+            else:
+                count = (hold.get('failures',0) if now-hold.get('checked',0)<7200 else 0)+1
+                # Jackett also returns 404 for expired links. A burst justifies
+                # slowing down, never inferring an account quota from a 404.
+                delay = min(3600,60*2**min(6,count-4)) if count>=4 else 0
+                if failure=='quota':
+                    delay = 86400
+                holds[provider] = dict(checked=now,reason=failure,failures=count,until=now+delay)
+            db.execute("INSERT OR REPLACE INTO sync_state VALUES ('source-provider-backoff',?)",(json.dumps(holds),))
+        hold = holds.get(provider,{})
+        if hold.get('until',0)>now:
+            reason = 'quota' if 'quota' in hold.get('reason','').lower() else 'source_unavailable'
+            raise_after = Deferred(hold['until']-now,reason)
+        else:
+            raise_after = None
+    if raise_after:
+        raise raise_after
+
+
 @contextmanager
 def measured(catalog, provider, stage):
     if not hasattr(catalog, 'source_metrics'):
@@ -50,6 +85,8 @@ def checkpoint(catalog, rid, value=None):
 async def resolve(catalog, release):
     if release.get('magnet'):
         return release['magnet']
+    if release.get('provider')=='kinozal':
+        source_hold(getattr(catalog,'store',None),'kinozal')
     if not hasattr(catalog, 'source_resolution_locks'):
         catalog.source_resolution_locks = WeakValueDictionary()
     # Serialize callers for the same release, while allowing other providers and
@@ -81,12 +118,20 @@ async def _resolve(catalog, release):
             try:
                 with measured(catalog, release.get('provider', release['id'].split(':')[0]), 'download'):
                     result = await catalog.jackett.download(item['download'])
+                if item.get('provider')=='kinozal':
+                    source_hold(getattr(catalog,'store',None),'kinozal','')
                 if isinstance(result, str) and result.startswith('magnet:?') and hasattr(catalog, 'put'):
                     fresh = catalog.release(release['id']) or item
                     fresh['magnet'] = result
                     catalog.put(fresh)
                 return result
+            except Deferred as error:
+                if error.reason=='quota' and item.get('provider')=='kinozal':
+                    source_hold(getattr(catalog,'store',None),'kinozal','quota')
+                raise
             except httpx.HTTPStatusError as error:
+                if item.get('provider')=='kinozal' and error.response.status_code==404:
+                    source_hold(getattr(catalog,'store',None),'kinozal','repeated_404')
                 if error.response.status_code in (404, 410):
                     state['bad_links'] = (state['bad_links']+[fingerprint])[-8:]
                     save()

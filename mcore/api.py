@@ -34,6 +34,10 @@ from .jackett_gate import Deferred
 async def lifespan(app):
     config = load()
     app.state.store = Store(config['state_dir'])
+    # Keep SQLite's WAL and SHM files available to the read-only monitor
+    # between short-lived connections. Never pin a read transaction.
+    wal_anchor = app.state.store.connect()
+    wal_anchor.execute('SELECT 1 FROM sqlite_schema LIMIT 1').fetchall()
     app.state.catalog = Catalog(app.state.store, config)
     app.state.torrents = Torrents(app.state.store, config)
     app.state.inspection = Inspection(app.state.torrents, config['state_dir'])
@@ -47,7 +51,10 @@ async def lifespan(app):
     tasks = [asyncio.create_task(supervise('catalog', app.state.catalog.synchronize, directory)), asyncio.create_task(app.state.catalog.images.run()), asyncio.create_task(app.state.torrents.maintain()), asyncio.create_task(app.state.torrents.alerts()), asyncio.create_task(supervise('source-index', app.state.source_index.run, directory)), asyncio.create_task(telemetry.publish(app.state.torrents, config['state_dir']))]
     tasks.append(asyncio.create_task(app.state.dvd.run()))
     tasks.append(asyncio.create_task(app.state.media_sources.run()))
-    yield
+    try:
+        yield
+    finally:
+        wal_anchor.close()
     for task in tasks:
         task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
@@ -509,6 +516,8 @@ async def start_release(body, metadata_only=False):
     except Deferred as error:
         if metadata_only:
             raise
+        if error.reason=='quota':
+            raise HTTPException(503, detail={'code':'tracker_quota','message':'Достигнут лимит скачиваний трекера. Выберите другую раздачу.'}, headers={'Retry-After':str(error.seconds)}) from error
         raise HTTPException(503, detail={'code':'tracker_busy', 'message':'Трекер занят или ожидает повторной авторизации. Повторите позже.'}, headers={'Retry-After':str(error.seconds)}) from error
     except (httpx.HTTPError, ValueError, RuntimeError) as error:
         raise HTTPException(502, detail={'code':'tracker_unavailable', 'message':'Трекер временно не отдаёт раздачу. Повторите позже или выберите другую.'})

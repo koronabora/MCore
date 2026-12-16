@@ -15,6 +15,7 @@ class SourceIndex:
         self.preparation_concurrency = min(concurrency,preparation_concurrency)
         self.requested = {}
         self.magnet_cursor = ''
+        self.preparation_turns = {}
         self.providers = getattr(catalog, 'config', {}).get('providers', [])
 
     def schedule(self, releases):
@@ -43,8 +44,15 @@ class SourceIndex:
             for provider in self.providers or [None]:
                 if provider in backoff:
                     continue
-                condition = " AND substr(j.release,1,instr(j.release,':')-1)=?" if provider else ''
+                condition = " AND substr(j.release,1,instr(j.release,':')-1)=? AND j.attempts=0" if provider else ''
                 index = ' INDEXED BY source_provider_due' if provider else ''
+                if provider:
+                    for r in db.execute('''SELECT j.*,NULL AS prepared_torrent FROM source_index_jobs j
+                            INDEXED BY source_retry_due WHERE j.completed=0 AND j.attempts>0 AND j.due<=?
+                            AND substr(j.release,1,instr(j.release,':')-1)=?
+                            AND NOT EXISTS (SELECT 1 FROM source_prepared p WHERE p.release=j.release)
+                            ORDER BY j.due LIMIT 8''',(now,provider)):
+                        candidates[r['release']] = r
                 for r in db.execute('SELECT j.*,NULL AS prepared_torrent FROM source_index_jobs j' + index +
                         ' WHERE j.completed=0 AND j.due<=?' + condition + '''
                         AND NOT EXISTS (SELECT 1 FROM source_prepared p WHERE p.release=j.release)
@@ -79,7 +87,10 @@ class SourceIndex:
                     continue
                 def priority(row):
                     requested, seeds = self.requested.get(row['release'], (0, 0))
-                    return (requested <= now-300, -seeds if requested > now-300 else 0, row['due'])
+                    provider = row['release'].partition(':')[0]
+                    retry = self.preparation_turns.get(provider,0)%4==3
+                    other_lane = not row['prepared_torrent'] and bool(row['attempts'])!=retry
+                    return (requested <= now-300, -seeds if requested > now-300 else 0, other_lane, row['due'])
                 waiting_providers = {row['release'].split(':',1)[0] for row in rows if not row['prepared_torrent']}
                 for row in sorted(rows, key=priority):
                     if row['release'] in active or row['release'] in preparing:
@@ -92,6 +103,7 @@ class SourceIndex:
                         if self.providers and sum(rid.split(':',1)[0]==provider for rid in preparing) >= per_provider:
                             continue
                         if len(preparing)<self.preparation_concurrency and prepared_count+len(preparing)<self.concurrency+self.preparation_concurrency:
+                            self.preparation_turns[provider] = self.preparation_turns.get(provider,0)+1
                             with user_work(self.requested.get(row['release'], (0, 0))[0] > now-300):
                                 preparing[row['release']]=asyncio.create_task(self.prepare(dict(row)))
                         continue

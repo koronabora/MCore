@@ -181,7 +181,11 @@ class ImageCache:
                 pass
         while True:
             with self.store.connect() as db:
-                jobs = db.execute('SELECT * FROM image_jobs WHERE completed=0 AND due<=? ORDER BY due LIMIT 2', (time.time(),)).fetchall()
+                now = time.time()
+                first, retries = [db.execute(f'''SELECT * FROM image_jobs INDEXED BY image_{lane}_lane
+                    WHERE completed=0 AND attempts{condition} AND due<=? ORDER BY due LIMIT 2''',
+                    (now,)).fetchall() for lane,condition in (('first','=0'),('retry','>0'))]
+                jobs = (first[:1]+retries+first[1:])[:2]
             if jobs:
                 await asyncio.gather(*(one(job) for job in jobs))
             await asyncio.sleep(2)

@@ -69,25 +69,48 @@ def identify(name, release):
     return '', None, None
 
 
+def pack_file(data):
+    # The release and index already form the row key. Keep the torrent hash
+    # here so a stale file can never be attached to a replacement torrent.
+    item = dict(data)
+    del item['release'], item['index']
+    item['_row_key'] = 1
+    return json.dumps(item,ensure_ascii=False,separators=(',',':'))
+
+
+def unpack_file(row):
+    item = json.loads(row['data'])
+    if item.pop('_row_key',None)==1:
+        item.update(release=row['release'],index=row['file'])
+    return item
+
+
 def register(store, release, torrent, files):
     if not files:
         return  # A failed/incomplete metadata refresh must not erase a manifest.
     annotated=[dict(file) for file in files]
     film_collections.annotate(release,annotated)
+    sources, episodes = [], []
+    for file in annotated:
+        episode, season, number = identify(file['name'], release)
+        if file.get('work_kind')=='film':
+            episode,season,number=file['episode'],None,file['number']
+        if not release.get('series') and not episode:
+            episode = 'movie' if len(files) == 1 else ''
+        episode = episode or f"file:{torrent}:{file['index']}"
+        data = dict(file, episode=episode, season=season, number=number, torrent=torrent, release=release['id'])
+        sources.append((release['id'], file['index'], pack_file(data)))
+        episodes.append((release['id'], torrent, file['index'], release['movie'], episode, season, number, file['name']))
     with store.connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        previous = db.execute('SELECT release,file,data FROM source_files WHERE release=? ORDER BY file',(release['id'],)).fetchall()
+        if (sources == [tuple(row) for row in previous] and
+                episodes == [tuple(row) for row in db.execute('SELECT * FROM episode_files WHERE release=? ORDER BY file',(release['id'],))]):
+            return
         db.execute('DELETE FROM source_files WHERE release=?', (release['id'],))
         db.execute('DELETE FROM episode_files WHERE release=?', (release['id'],))
-        for file in annotated:
-            episode, season, number = identify(file['name'], release)
-            if file.get('work_kind')=='film':
-                episode,season,number=file['episode'],None,file['number']
-            if not release.get('series') and not episode:
-                episode = 'movie' if len(files) == 1 else ''
-            episode = episode or f"file:{torrent}:{file['index']}"
-            data = dict(file, episode=episode, season=season, number=number, torrent=torrent, release=release['id'])
-            db.execute('INSERT OR REPLACE INTO source_files VALUES (?,?,?)', (release['id'], file['index'], json.dumps(data)))
-            db.execute('INSERT OR REPLACE INTO episode_files VALUES (?,?,?,?,?,?,?,?)',
-                       (release['id'], torrent, file['index'], release['movie'], episode, season, number, file['name']))
+        db.executemany('INSERT OR REPLACE INTO source_files VALUES (?,?,?)',sources)
+        db.executemany('INSERT OR REPLACE INTO episode_files VALUES (?,?,?,?,?,?,?,?)',episodes)
         db.execute('INSERT INTO source_versions(release,revision) VALUES (?,1) ON CONFLICT(release) DO UPDATE SET revision=revision+1', (release['id'],))
     refresh_season_totals(store, release['movie'])
 
@@ -151,7 +174,7 @@ def catalog(store, releases, aliases, uid, ignore_derived=False):
     for row in rows:
         if row['release'] not in by_release:
             continue
-        file = json.loads(row['data'])
+        file = unpack_file(row)
         if (file.get('release') != row['release'] or file.get('index') != row['file']
                 or by_release[row['release']].get('torrent_id') and file.get('torrent') != by_release[row['release']]['torrent_id']):
             continue

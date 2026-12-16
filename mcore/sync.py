@@ -15,6 +15,7 @@ class Synchronizer:
         self.store = catalog.store
         self.turn = 0
         self.provider_turns = {}
+        self.lane_turns = {}
         self.progress_at = 0
 
     def enqueue(self, db, kind, provider, payload, due=None):
@@ -58,18 +59,26 @@ class Synchronizer:
 
     def progress(self):
         with self.store.connect() as db:
-            rows = db.execute('SELECT kind,count(*) total,sum(completed>0) visited,sum(attempts>0) retrying,min(CASE WHEN completed=0 THEN due END) next_due FROM sync_jobs GROUP BY kind').fetchall()
+            db.execute('BEGIN')
+            rows = db.execute("""SELECT kind,total,completed visited,retrying,
+                (SELECT min(due) FROM sync_jobs WHERE kind=q.kind AND completed=0) next_due
+                FROM queue_totals q WHERE queue='sync_jobs' AND total>0 ORDER BY kind""").fetchall()
             known = db.execute('SELECT count(*) FROM releases').fetchone()[0]
-            last = db.execute('SELECT max(completed) FROM sync_jobs').fetchone()[0]
-            files = db.execute('SELECT count(*) files,count(DISTINCT release) releases FROM source_files').fetchone()
-            images = dict(db.execute('SELECT count(*) total,sum(completed>0) completed,sum(completed=0 AND attempts>0) retrying FROM image_jobs').fetchone())
-            sources = dict(db.execute('SELECT count(*) total,sum(completed>0) completed,sum(completed=0 AND due<=?) ready,sum(completed=0 AND due>?) waiting,sum(completed=0 AND attempts>0) retrying FROM source_index_jobs', (time.time(),time.time())).fetchone())
+            last = max((db.execute('SELECT max(completed) FROM sync_jobs WHERE kind=?',(r['kind'],)).fetchone()[0] for r in rows),default=None)
+            files = db.execute('SELECT files,releases FROM file_totals').fetchone()
+            def totals(queue):
+                return dict(db.execute('''SELECT coalesce(sum(total),0) total,coalesce(sum(completed),0) completed,
+                    coalesce(sum(retrying),0) retrying FROM queue_totals WHERE queue=?''',(queue,)).fetchone())
+            images = totals('image_jobs')
+            sources = totals('source_index_jobs')
+            sources['waiting'] = db.execute('SELECT count(*) FROM source_index_jobs WHERE completed=0 AND due>?',(time.time(),)).fetchone()[0]
+            sources['ready'] = sources['total']-sources['completed']-sources['waiting']
             sources['prepared']=db.execute('SELECT count(*) FROM source_prepared p CROSS JOIN source_index_jobs j ON j.release=p.release WHERE j.completed=0').fetchone()[0]
             sources['needs_source']=sources['total']-(sources['completed'] or 0)-sources['prepared']
             rechecks = dict(db.execute("SELECT count(*) total,sum(checked>=requested) completed,sum(error<>'') retrying FROM identity_rechecks").fetchone())
             series_rechecks = dict(db.execute("SELECT count(*) total,coalesce(sum(checked>=requested),0) completed,coalesce(sum(error<>''),0) retrying FROM series_rechecks").fetchone())
             section_names = {(r['provider'],r['section']):dict(r) for r in db.execute('SELECT * FROM archive_sections')}
-            providers = [dict(r) for r in db.execute("SELECT json_extract(data,'$.provider') provider,count(*) releases FROM releases GROUP BY provider")]
+            providers = [dict(r) for r in db.execute("SELECT provider,releases FROM provider_totals WHERE releases>0 ORDER BY provider")]
             pages = db.execute("SELECT provider,payload,completed,attempts,error,due FROM sync_jobs WHERE kind='archive'").fetchall()
             seen = {(r['provider'],r['section']):r['total'] for r in db.execute('SELECT provider,section,count(*) total FROM archive_seen GROUP BY provider,section')}
         sections = {}
@@ -115,10 +124,28 @@ class Synchronizer:
             for i in range(len(kinds)):
                 kind = kinds[(turn+i)%len(kinds)]
                 guest = self.catalog.config.get('public_catalog_providers', []) if kind == 'search' else []
+                if only_provider:
+                    if only_provider in guest:
+                        continue
+                    # Preserve a first-pass majority without starving due retries
+                    # or refreshes behind a million as-yet-unvisited releases.
+                    lanes = ('first','first','retry','first','refresh')
+                    conditions = {'first':'completed=0 AND attempts=0',
+                                  'retry':'completed=0 AND attempts>0','refresh':'completed>0'}
+                    key = (only_provider,kind)
+                    slot = self.lane_turns.get(key,0)
+                    for lane in dict.fromkeys(lanes[slot:]+lanes[:slot]):
+                        job = db.execute(f'''SELECT * FROM sync_jobs INDEXED BY sync_{lane}_lane
+                            WHERE provider=? AND kind=? AND {conditions[lane]} AND due<=?
+                            ORDER BY due LIMIT 1''',(only_provider,kind,time.time())).fetchone()
+                        if job:
+                            self.lane_turns[key] = (slot+1)%len(lanes)
+                            return job, turn if len(kinds)==1 else (turn+i+1)%len(kinds)
+                    continue
                 guest_filter = ' AND provider NOT IN ('+','.join('?' for _ in guest)+')' if guest else ''
-                job = db.execute('SELECT * FROM sync_jobs'+(' INDEXED BY sync_provider_frontier' if only_provider else '')+' WHERE kind=? AND due<=?'+
-                    (' AND provider=?' if only_provider else '')+guest_filter+' ORDER BY (completed>0),due LIMIT 1',
-                    ((kind, time.time(), only_provider) if only_provider else (kind, time.time()))+tuple(guest)).fetchone()
+                job = db.execute('SELECT * FROM sync_jobs WHERE kind=? AND due<=?'+
+                    guest_filter+' ORDER BY (completed>0),due LIMIT 1',
+                    (kind,time.time(),*guest)).fetchone()
                 if job:
                     return job, turn if len(kinds)==1 else (turn+i+1)%len(kinds)
         return None, turn
