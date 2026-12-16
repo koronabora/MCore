@@ -68,6 +68,11 @@ class Store:
                 CREATE TABLE IF NOT EXISTS source_resolution (release TEXT PRIMARY KEY, data TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS source_versions (release TEXT PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 0);
                 CREATE TABLE IF NOT EXISTS archive_seen (provider TEXT, section TEXT, release TEXT, seen REAL, PRIMARY KEY(provider,section,release));
+                CREATE TABLE IF NOT EXISTS archive_watch (job TEXT PRIMARY KEY,provider TEXT NOT NULL,
+                    hot INTEGER DEFAULT 0,depth INTEGER DEFAULT 0,checks INTEGER DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS fresh_releases (release TEXT PRIMARY KEY,provider TEXT NOT NULL,
+                    detail TEXT NOT NULL,discovered REAL NOT NULL);
+                CREATE INDEX IF NOT EXISTS fresh_discovered ON fresh_releases(provider,discovered);
                 CREATE INDEX IF NOT EXISTS sync_pending ON sync_jobs(kind,completed,due);
                 CREATE INDEX IF NOT EXISTS sync_provider_frontier ON sync_jobs(provider,kind,(completed>0),due);
                 CREATE TABLE IF NOT EXISTS series_rechecks (release TEXT PRIMARY KEY, requested REAL, checked REAL DEFAULT 0, error TEXT DEFAULT '');

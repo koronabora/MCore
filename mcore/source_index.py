@@ -6,6 +6,7 @@ import time
 from . import episodes, tracker_control, manifests
 from .jackett_gate import Deferred
 from .priority import user_work, background_work
+from .arrivals import DAY
 
 
 class SourceIndex:
@@ -58,6 +59,15 @@ class SourceIndex:
                         AND NOT EXISTS (SELECT 1 FROM source_prepared p WHERE p.release=j.release)
                         ORDER BY j.due LIMIT 128''',(now,provider) if provider else (now,)):
                     candidates[r['release']] = r
+                if provider and self.preparation_turns.get(provider,0)%4==1:
+                    for r in db.execute('''SELECT j.*,NULL AS prepared_torrent,1 AS fresh FROM
+                            (SELECT release FROM fresh_releases WHERE provider=? AND discovered>?
+                             ORDER BY discovered DESC LIMIT 256) f
+                            CROSS JOIN source_index_jobs j ON j.release=f.release
+                            WHERE j.completed=0 AND j.attempts=0 AND j.due<=?
+                            AND NOT EXISTS (SELECT 1 FROM source_prepared p WHERE p.release=j.release)
+                            LIMIT 8''',(provider,now-DAY,now)):
+                        candidates[r['release']] = r
             if requested:
                 for r in db.execute('SELECT j.*,p.torrent AS prepared_torrent FROM source_index_jobs j LEFT JOIN source_prepared p ON p.release=j.release WHERE j.completed=0 AND j.due<=? AND j.release IN ('+','.join('?' for _ in requested)+')', (now,*requested)):
                     candidates[r['release']] = r
@@ -90,7 +100,8 @@ class SourceIndex:
                     provider = row['release'].partition(':')[0]
                     retry = self.preparation_turns.get(provider,0)%4==3
                     other_lane = not row['prepared_torrent'] and bool(row['attempts'])!=retry
-                    return (requested <= now-300, -seeds if requested > now-300 else 0, other_lane, row['due'])
+                    return (requested <= now-300, -seeds if requested > now-300 else 0, other_lane,
+                            'fresh' not in row.keys(), row['due'])
                 waiting_providers = {row['release'].split(':',1)[0] for row in rows if not row['prepared_torrent']}
                 for row in sorted(rows, key=priority):
                     if row['release'] in active or row['release'] in preparing:

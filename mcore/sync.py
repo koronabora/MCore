@@ -4,7 +4,7 @@ import hashlib
 import json
 import time
 import httpx
-from . import archive, tracker_control, rt_sections
+from . import archive, arrivals, tracker_control, rt_sections
 from .jackett_gate import Deferred
 from .priority import background_work
 
@@ -16,6 +16,7 @@ class Synchronizer:
         self.turn = 0
         self.provider_turns = {}
         self.lane_turns = {}
+        self.watch_turns = {}
         self.progress_at = 0
 
     def enqueue(self, db, kind, provider, payload, due=None):
@@ -23,6 +24,9 @@ class Synchronizer:
         key = hashlib.sha256((kind+provider+raw).encode()).hexdigest()
         db.execute('INSERT OR IGNORE INTO sync_jobs(id,kind,provider,payload,due) VALUES (?,?,?,?,?)',
                    (key, kind, provider, raw, time.time() if due is None else due))
+        if kind=='archive':
+            arrivals.register(db,key,provider,payload.get('path',''))
+        return key
 
     def seed(self):
         with self.store.connect() as db:
@@ -41,6 +45,8 @@ class Synchronizer:
                         for fid in sorted(rt_sections.ANCHORS):
                             self.enqueue(db,'archive',provider,{'path':'/forum/viewforum.php?f='+fid})
                         rt_sections.spread_empty(db)
+                    arrivals.seed(db,provider,self.catalog.config.get('sync_seconds',21600))
+            db.execute('DELETE FROM fresh_releases WHERE discovered<?',(time.time()-arrivals.DAY,))
             db.commit()
             since = db.execute("SELECT value FROM sync_state WHERE key='seed-updated-051'").fetchone()
             timestamp = time.time()
@@ -84,6 +90,7 @@ class Synchronizer:
             series_rechecks = dict(db.execute("SELECT count(*) total,coalesce(sum(checked>=requested),0) completed,coalesce(sum(error<>''),0) retrying FROM series_rechecks").fetchone())
             section_names = {(r['provider'],r['section']):dict(r) for r in db.execute('SELECT * FROM archive_sections')}
             tree = db.execute("SELECT value FROM sync_state WHERE key='rt-tree'").fetchone()
+            watches = arrivals.progress(db)
             providers = [dict(r) for r in db.execute("SELECT provider,releases FROM provider_totals WHERE releases>0 ORDER BY provider")]
             pages = db.execute("SELECT provider,payload,completed,attempts,error,due FROM sync_jobs WHERE kind='archive'").fetchall()
             seen = {(r['provider'],r['section']):r['total'] for r in db.execute('SELECT provider,section,count(*) total FROM archive_seen GROUP BY provider,section')}
@@ -106,26 +113,34 @@ class Synchronizer:
         return {'known_releases': known, 'last_success': last, 'jobs': [dict(r) for r in rows], 'interval_seconds': self.catalog.config['sync_seconds'],
                 'file_index': dict(files), 'image_cache': images, 'source_jobs': sources, 'identity_rechecks': rechecks, 'series_rechecks': series_rechecks, 'providers': providers, 'sections': list(sections.values()),
                 'rutracker_tree': json.loads(tree[0]) if tree else None,
+                'arrivals': watches,
                 'coverage_note': 'Counts cover discovered pages, not a claim that every tracker release is indexed.'}
 
     async def step(self, only_provider=None):
         with background_work('catalog'):
             return await self._step(only_provider)
 
-    async def _store_rows(self, provider, section, rows):
+    async def _store_rows(self, provider, section, rows, watch=False):
         """Yield between short transactions. A partial page is safe to replay."""
         from .catalog import normalize
         items = await asyncio.to_thread(lambda: [normalize(provider,row) for row in rows])
+        found=0
         for offset in range(0,len(items),5):
             with self.store.connect() as db:
                 for item in items[offset:offset+5]:
                     if item:
+                        new=watch and not db.execute('SELECT 1 FROM releases WHERE id=?',(item['id'],)).fetchone()
                         self.catalog.put(item,db)
                         db.execute('INSERT OR REPLACE INTO archive_seen VALUES (?,?,?,?)',
                                    (provider,section,item['id'],time.time()))
-                        self.enqueue(db,'detail',provider,{'release':item['id']})
+                        detail=self.enqueue(db,'detail',provider,{'release':item['id']})
+                        if new:
+                            db.execute('INSERT OR IGNORE INTO fresh_releases VALUES (?,?,?,?)',
+                                       (item['id'],provider,detail,time.time()))
+                            found+=1
             # Never keep the SQLite write lock across a scheduling point.
             await asyncio.sleep(0)
+        return found
 
     def _next_job(self, only_provider, turn):
         kinds = ('archive', 'detail', 'screenshots', 'search')
@@ -143,6 +158,13 @@ class Synchronizer:
                                 (time.time(),)).fetchone()
                 if tree:
                     return tree,turn
+            if only_provider and len(kinds)>1 and self.catalog.config.get('archive_enabled',True):
+                tick=self.watch_turns.get(only_provider,0)
+                self.watch_turns[only_provider]=tick+1
+                if tick%3==0:
+                    job=arrivals.next_page(db,only_provider,tick//3)
+                    if job:
+                        return job,turn
             first_pass = db.execute("SELECT 1 FROM sync_jobs WHERE kind='archive' AND completed=0 AND due<=?"+
                 (' AND provider=?' if only_provider else '')+' LIMIT 1',
                 (time.time(),only_provider) if only_provider else (time.time(),)).fetchone()
@@ -166,6 +188,16 @@ class Synchronizer:
                                   'retry':'completed=0 AND attempts>0','refresh':'completed>0'}
                     key = (only_provider,kind)
                     slot = self.lane_turns.get(key,0)
+                    if kind=='detail' and slot==1:
+                        job=db.execute('''SELECT j.* FROM
+                            (SELECT detail FROM fresh_releases WHERE provider=? AND discovered>?
+                             ORDER BY discovered DESC LIMIT 256) f
+                            CROSS JOIN sync_jobs j ON j.id=f.detail
+                            WHERE j.completed=0 AND j.attempts=0 AND j.due<=? LIMIT 1''',
+                            (only_provider,time.time()-arrivals.DAY,time.time())).fetchone()
+                        if job:
+                            self.lane_turns[key]=slot+1
+                            return job,(turn+i+1)%len(kinds)
                     for lane in dict.fromkeys(lanes[slot:]+lanes[:slot]):
                         job = db.execute(f'''SELECT * FROM sync_jobs INDEXED BY sync_{lane}_lane
                             WHERE provider=? AND kind=? AND {conditions[lane]} AND due<=?
@@ -226,7 +258,11 @@ class Synchronizer:
             else:
                 rows, links, sections = await archive.page(self.catalog.metadata, provider, payload['path'], include_sections=True)
                 section=archive.section(provider,payload['path'])
-                await self._store_rows(provider,section,rows)
+                with self.store.connect() as db:
+                    watch=db.execute('SELECT depth FROM archive_watch WHERE job=?',(job['id'],)).fetchone()
+                    depth=watch[0] if watch else 0
+                    following=arrivals.follow(db,provider,section,rows,links,depth) if watch else None
+                found=await self._store_rows(provider,section,rows,watch is not None)
                 fingerprint = hashlib.sha256(json.dumps([r['Id'] for r in rows]).encode()).hexdigest()
                 with self.store.connect() as db:
                     parent=db.execute('SELECT series FROM archive_sections WHERE provider=? AND section=?',(provider,section)).fetchone()
@@ -240,10 +276,17 @@ class Synchronizer:
                     if rows:
                         db.execute('INSERT OR IGNORE INTO sync_state VALUES (?,?)', ('fingerprint:'+provider+fingerprint, payload['path']))
                     db.execute('INSERT OR REPLACE INTO sync_state VALUES (?,?)', ('page:'+provider+payload['path'], fingerprint))
+                    delay=self.catalog.config.get('sync_request_delay',3)
+                    next_id=None
                     for path in links:
-                        self.enqueue(db, 'archive', provider, {'path': path}, time.time()+self.catalog.config.get('sync_request_delay', 3))
-                    if provider=='rutracker' and rt_sections.slow_section(db,section):
-                        interval=max(interval,rt_sections.WEEK)
+                        key=self.enqueue(db,'archive',provider,{'path':path},time.time()+delay)
+                        if path==following:
+                            next_id=key
+                    slow=provider=='rutracker' and rt_sections.slow_section(db,section)
+                    interval=arrivals.finish(db,job,payload['path'],depth,found,next_id,interval,delay,slow)
+                    db.execute("UPDATE sync_jobs SET completed=?,due=?,attempts=0,error='' WHERE id=?",
+                               (time.time(),time.time()+interval,job['id']))
+                return True
             with self.store.connect() as db:
                 db.execute("UPDATE sync_jobs SET completed=?,due=?,attempts=0,error='' WHERE id=?", (time.time(), time.time()+interval, job['id']))
         except (ValueError, OSError, TimeoutError, KeyError, RuntimeError, httpx.HTTPError) as error:
